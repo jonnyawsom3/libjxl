@@ -264,15 +264,35 @@ bool EncodeImageJXL(const JXLCompressParams& params, const PackedPixelFile& ppf,
     basic_info.num_extra_channels =
         std::max<uint32_t>(num_alpha_channels, ppf.info.num_extra_channels);
     basic_info.num_color_channels = ppf.info.num_color_channels;
-    const bool lossless = (params.distance == 0);
-    auto non_perceptual_option = std::find_if(
-        params.options.begin(), params.options.end(), [](JXLOption option) {
-          return option.id ==
-                 JXL_ENC_FRAME_SETTING_DISABLE_PERCEPTUAL_HEURISTICS;
-        });
+    // Near-lossless Modular coding also uses distance 0, but it must not be
+    // marked as mathematically lossless. JxlEncoderSetFrameDistance() has
+    // already seen the Modular near-lossless frame option and deliberately
+    // leaves the frame's lossless flag false; keep the CLI wrapper consistent
+    // with that API contract here.
+    const auto near_lossless_option =
+        std::find_if(params.options.begin(), params.options.end(),
+                     [](const JXLOption& option) {
+                       return option.id ==
+                                  JXL_ENC_FRAME_SETTING_MODULAR_NEAR_LOSSLESS &&
+                              option.frame_index == 0;
+                     });
+    const bool near_lossless =
+        near_lossless_option != params.options.end() &&
+        !near_lossless_option->is_float && near_lossless_option->ival > 0;
+    const bool lossless = (params.distance == 0) && !near_lossless;
+    auto non_perceptual_option =
+        std::find_if(params.options.begin(), params.options.end(),
+                     [](const JXLOption& option) {
+                       return option.id ==
+                              JXL_ENC_FRAME_SETTING_DISABLE_PERCEPTUAL_HEURISTICS;
+                     });
     const bool non_perceptual = non_perceptual_option != params.options.end() &&
                                 non_perceptual_option->ival == 1;
-    basic_info.uses_original_profile = TO_JXL_BOOL(lossless || non_perceptual);
+    // Use the original profile in both exact-lossless and sample-domain
+    // near-lossless modes; otherwise an XYB colour transform would invalidate
+    // the stated per-channel sample error bound.
+    basic_info.uses_original_profile =
+        TO_JXL_BOOL(lossless || near_lossless || non_perceptual);
     if (params.override_bitdepth != 0) {
       basic_info.bits_per_sample = params.override_bitdepth;
       basic_info.exponent_bits_per_sample =

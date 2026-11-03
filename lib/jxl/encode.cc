@@ -2079,8 +2079,10 @@ JxlEncoderStatus JxlEncoderFrameSettingsSetOption(
       frame_settings->values.cparams.options.near_lossless_error =
           static_cast<uint32_t>(value);
       if (value > 0) {
+        // This option changes how Modular residuals are quantized; it must
+        // not implicitly select Modular mode. Callers must also enable
+        // JXL_ENC_FRAME_SETTING_MODULAR (the CLI equivalent is -m 1).
         frame_settings->values.lossless = false;
-        frame_settings->values.cparams.modular_mode = true;
         frame_settings->values.cparams.butteraugli_distance = 0.0f;
         frame_settings->values.cparams.color_transform =
             jxl::ColorTransform::kNone;

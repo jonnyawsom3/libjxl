@@ -455,8 +455,9 @@ struct CompressArgs {
     cmdline->AddOptionValue(
         '\0', "modular_near_lossless", "ERROR",
         "Enable predictor-residual near-lossless coding in Modular mode. "
-        "0 disables it; 1..255 is the maximum absolute sample error. "
-        "This selects Modular mode and distance 0; output is still lossy.",
+        "Requires -m 1 (--modular=1); 0 disables it and 1..255 sets the "
+        "maximum absolute sample error. Sets distance 0 and replaces the "
+        "ordinary lossy Modular residual path; output is still lossy.",
         &modular_near_lossless, &ParseInt64, 4);
 
     cmdline->AddOptionValue(
@@ -726,8 +727,11 @@ void SetDistanceFromFlags(CommandLineParser* cmdline, CompressArgs* args,
     exit(EXIT_FAILURE);
   }
   if (args->modular_near_lossless > 0) {
-    if (args->modular == jxl::Override::kOff) {
-      std::cerr << "--modular_near_lossless requires --modular=1.\n";
+    // Near-lossless is a residual-coding mode within Modular, not a mode
+    // selector. Require the caller to explicitly select Modular with -m 1;
+    // do not silently turn a VarDCT/default encode into Modular.
+    if (args->modular != jxl::Override::kOn) {
+      std::cerr << "--modular_near_lossless requires -m 1 (--modular=1).\n";
       exit(EXIT_FAILURE);
     }
     if (distance_set && args->distance != 0.0) {
@@ -738,7 +742,6 @@ void SetDistanceFromFlags(CommandLineParser* cmdline, CompressArgs* args,
       std::cerr << "--modular_near_lossless requires --alpha_distance=0.\n";
       exit(EXIT_FAILURE);
     }
-    args->modular = jxl::Override::kOn;
     args->distance = 0.0;
     args->alpha_distance = 0.0;
     args->lossless_jpeg = JXL_FALSE;

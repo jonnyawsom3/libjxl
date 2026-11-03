@@ -94,6 +94,11 @@ struct ModularOptions {
   enum class TreeMode { kGradientOnly, kWPOnly, kNoWP, kDefault };
   TreeMode wp_tree_mode = TreeMode::kDefault;
 
+  // Encoder-only maximum error for modular prediction residuals, indexed by
+  // channel. Zero keeps that channel lossless. The decoder does not need this
+  // value: it decodes the quantized residuals as ordinary modular symbols.
+  std::vector<uint32_t> max_residual_error;
+
   // Skip fast paths in the encoder.
   bool skip_encoder_fast_path = false;
 

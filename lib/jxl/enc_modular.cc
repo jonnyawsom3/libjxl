@@ -137,20 +137,6 @@ Status MergeTrees(const std::vector<Tree>& trees,
   return true;
 }
 
-void QuantizeChannel(Channel& ch, const int q) {
-  if (q == 1) return;
-  for (size_t y = 0; y < ch.plane.ysize(); y++) {
-    pixel_type* row = ch.plane.Row(y);
-    for (size_t x = 0; x < ch.plane.xsize(); x++) {
-      if (row[x] < 0) {
-        row[x] = -((-row[x] + q / 2) / q) * q;
-      } else {
-        row[x] = ((row[x] + q / 2) / q) * q;
-      }
-    }
-  }
-}
-
 // convert binary32 float that corresponds to custom [bits]-bit float (with
 // [exp_bits] exponent bits) to a [bits]-bit integer representation that should
 // fit in pixel_type
@@ -611,25 +597,11 @@ Status ModularFrameEncoder::Init(const FrameHeader& frame_header,
   }
   cparams_.options.nb_repeats = std::min(1.0f, cparams_.options.nb_repeats);
 
-  if ((cparams_.options.predictor == Predictor::Average0 ||
-       cparams_.options.predictor == Predictor::Average1 ||
-       cparams_.options.predictor == Predictor::Average2 ||
-       cparams_.options.predictor == Predictor::Average3 ||
-       cparams_.options.predictor == Predictor::Average4 ||
-       cparams_.options.predictor == Predictor::Weighted) &&
-      !cparams_.ModularPartIsLossless()) {
-    // Lossy + Average/Weighted predictors does not work, so switch to default
-    // predictors.
-    cparams_.options.predictor = kUndefinedPredictor;
-  }
-
   if (cparams_.options.predictor == kUndefinedPredictor) {
     // no explicit predictor(s) given, set a good default
     if ((cparams_.speed_tier <= SpeedTier::kGlacier ||
          cparams_.modular_mode == false) &&
         cparams_.IsLossless() && cparams_.responsive == JXL_FALSE) {
-      // TODO(veluca): allow all predictors that don't break residual
-      // multipliers in lossy mode.
       cparams_.options.predictor = Predictor::Variable;
     } else if (cparams_.responsive || cparams_.lossy_palette) {
       // zero predictor for Squeeze residues and lossy palette indices
@@ -637,8 +609,10 @@ Status ModularFrameEncoder::Init(const FrameHeader& frame_header,
       // common predictors used by Variable in squeezed images, including none.
       cparams_.options.predictor = Predictor::Zero;
     } else if (!cparams_.IsLossless()) {
-      // If not responsive and lossy. TODO(veluca): use near_lossless instead?
-      cparams_.options.predictor = Predictor::Gradient;
+      // The residual compander uses unit MA multipliers, so every modular
+      // predictor is valid in lossy mode. Let the MA tree choose per pixel.
+      cparams_.options.predictor =
+          cparams_.modular_mode ? Predictor::Variable : Predictor::Gradient;
     } else if (cparams_.speed_tier < SpeedTier::kFalcon) {
       // try median and weighted predictor for anything else
       cparams_.options.predictor = Predictor::Best;
@@ -651,12 +625,6 @@ Status ModularFrameEncoder::Init(const FrameHeader& frame_header,
     }
   } else {
     if (cparams_.lossy_palette) cparams_.options.predictor = Predictor::Zero;
-  }
-  if (!cparams_.ModularPartIsLossless()) {
-    if (cparams_.options.predictor == Predictor::Weighted ||
-        cparams_.options.predictor == Predictor::Variable ||
-        cparams_.options.predictor == Predictor::Best)
-      cparams_.options.predictor = Predictor::Zero;
   }
   tree_splits_.push_back(0);
   if (cparams_.modular_mode == false) {
@@ -678,10 +646,15 @@ Status ModularFrameEncoder::Init(const FrameHeader& frame_header,
   stream_options_.resize(num_streams, cparams_.options);
 
   stream_options_[0] = cparams_.options;
-  if (cparams_.speed_tier == SpeedTier::kFalcon) {
-    stream_options_[0].tree_kind = ModularOptions::TreeKind::kWPFixedDC;
-  } else if (cparams_.speed_tier == SpeedTier::kThunder) {
-    stream_options_[0].tree_kind = ModularOptions::TreeKind::kGradientFixedDC;
+  // Fixed single-predictor trees are useful for the lossless and VarDCT DC
+  // paths, but would prevent lossy modular mode from using the full predictor
+  // set with residual companding.
+  if (!cparams_.modular_mode || cparams_.IsLossless()) {
+    if (cparams_.speed_tier == SpeedTier::kFalcon) {
+      stream_options_[0].tree_kind = ModularOptions::TreeKind::kWPFixedDC;
+    } else if (cparams_.speed_tier == SpeedTier::kThunder) {
+      stream_options_[0].tree_kind = ModularOptions::TreeKind::kGradientFixedDC;
+    }
   }
   stream_options_[0].histogram_params =
       HistogramParams::ForModular(cparams_, {}, streaming_mode);
@@ -1030,7 +1003,9 @@ Status ModularFrameEncoder::ComputeEncodingData(
         }
       }
       if (q < 1) q = 1;
-      QuantizeChannel(gi.channel[i], q);
+      // Keep the source samples intact. The quantization is applied to
+      // predictor residuals during modular tokenization, where the encoder
+      // can feed the reconstructed sample back into subsequent predictions.
       quants_[i] = q;
     }
   }
@@ -1092,6 +1067,32 @@ Status ModularFrameEncoder::ComputeEncodingData(
   JXL_RETURN_IF_ERROR(RunOnPool(pool, 0, stream_params_.size(),
                                 ThreadPool::NoInit, process_row,
                                 "ChooseParams"));
+
+  // Convert the former per-channel quantization step into a maximum
+  // prediction-residual error. It is encoder-only; the decoder simply
+  // reconstructs the residual values written to the bitstream.
+  if (!quants_.empty()) {
+    for (size_t stream_id = 0; stream_id < stream_images_.size();
+         stream_id++) {
+      const Image& image = stream_images_[stream_id];
+      std::vector<uint32_t>& errors =
+          stream_options_[stream_id].max_residual_error;
+      errors.assign(image.channel.size(), 0);
+      for (size_t i = image.nb_meta_channels; i < image.channel.size(); i++) {
+        size_t channel_id =
+            stream_id == 0
+                ? i
+                : gi_channel_[stream_id][i - image.nb_meta_channels];
+        if (channel_id < quants_.size()) {
+          errors[i] = quants_[channel_id] / 2;
+        }
+      }
+    }
+    // These factors used to be serialized in MA leaves as exact multipliers.
+    // Residual companding is not a multiple-of-N transform, so ComputeTree
+    // must not use them to build MA leaf multipliers.
+  }
+
   {
     // Clear out channels that have been copied to groups.
     Image& full_image = stream_images_[0];
@@ -1112,7 +1113,14 @@ Status ModularFrameEncoder::ComputeEncodingData(
 
 Status ModularFrameEncoder::ComputeTree(ThreadPool* pool) {
   std::vector<ModularMultiplierInfo> multiplier_info;
-  if (!quants_.empty()) {
+  const bool use_residual_quantization = std::any_of(
+      stream_options_.begin(), stream_options_.end(),
+      [](const ModularOptions& options) {
+        return std::any_of(options.max_residual_error.begin(),
+                           options.max_residual_error.end(),
+                           [](uint32_t error) { return error != 0; });
+      });
+  if (!quants_.empty() && !use_residual_quantization) {
     for (uint32_t stream_id = 0; stream_id < stream_images_.size();
          stream_id++) {
       // skip non-modular stream_ids
@@ -1530,10 +1538,7 @@ Status ModularFrameEncoder::PrepareStreamParams(const Rect& rect,
   } else if (cparams.speed_tier <= SpeedTier::kKitten) {
     nb_wp_modes = 2;
   }
-  // With a fixed tree (jxl_from_tree), the image is not what gets coded (it
-  // can hold placeholder channels), so a search on it only picks a mode at
-  // random: keep the default.
-  if (nb_wp_modes > 1 && cparams_.custom_fixed_tree.empty() &&
+  if (nb_wp_modes > 1 &&
       PredictorHasWeighted(stream_options_[stream_id].predictor)) {
     float best_cost = std::numeric_limits<float>::max();
     stream_options_[stream_id].wp_mode = 0;
@@ -1565,7 +1570,7 @@ int QuantizeWP(const int32_t* qrow, size_t onerow, size_t c, size_t x, size_t y,
   } else {
     residual = std::round(svalue);
   }
-  if (residual > 2 || residual < -2) residual = std::round(svalue * 0.5f) * 2;
+  residual = QuantizeModularResidual(residual, 1);
   return residual + pred.guess;
 }
 
@@ -1577,7 +1582,7 @@ int QuantizeGradient(const int32_t* qrow, size_t onerow, size_t c, size_t x,
   svalue -= pred.guess;
   if (svalue > -q_deadzone && svalue < q_deadzone) svalue = 0;
   int residual = std::round(svalue);
-  if (residual > 2 || residual < -2) residual = std::round(svalue * 0.5f) * 2;
+  residual = QuantizeModularResidual(residual, 1);
   return residual + pred.guess;
 }
 

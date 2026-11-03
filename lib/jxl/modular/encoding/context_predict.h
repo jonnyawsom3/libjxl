@@ -381,6 +381,22 @@ static constexpr size_t kNumNonrefProperties =
 constexpr size_t kWPProp = kNumNonrefProperties - weighted::kNumProperties;
 constexpr size_t kGradientProp = 9;
 
+// Move larger residuals toward zero while preserving the common small
+// residuals. The returned residual differs from the input by at most
+// max_error. This is deliberately performed in prediction space: the encoder
+// reconstructs each pixel from the same prediction and quantized residual
+// that the decoder will use.
+JXL_INLINE pixel_type_w QuantizeModularResidual(pixel_type_w residual,
+                                                uint32_t max_error) {
+  if (max_error == 0 || (residual >= -2 && residual <= 2)) return residual;
+  // Compute the excess without negating the minimum signed value.
+  const pixel_type_w excess =
+      residual < 0 ? -(residual + 2) : residual - 2;
+  const pixel_type_w reduction =
+      std::min<pixel_type_w>(max_error, excess);
+  return residual < 0 ? residual + reduction : residual - reduction;
+}
+
 // Clamps gradient to the min/max of n, w (and l, implicitly).
 static JXL_INLINE int32_t ClampedGradient(const int32_t n, const int32_t w,
                                           const int32_t l) {

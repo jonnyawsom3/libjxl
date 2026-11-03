@@ -717,25 +717,37 @@ bool TreeSamples::IsSameSample(size_t a, size_t b) const {
   return ret;
 }
 
-void TreeSamples::AddSample(pixel_type_w pixel, const Properties &properties,
-                            const pixel_type_w *predictions,
-                            uint32_t max_residual_error) {
+Status TreeSamples::AddSample(pixel_type_w pixel,
+                               const Properties &properties,
+                               const pixel_type_w *predictions,
+                               uint32_t max_error) {
+  std::array<ResidualToken, kNumModularEncoderPredictors> sample_tokens;
   for (size_t i = 0; i < predictors.size(); i++) {
-    pixel_type v = pixel - predictions[static_cast<int>(predictors[i])];
-    v = QuantizeModularResidual(v, max_residual_error);
+    const int64_t residual =
+        pixel - predictions[static_cast<int>(predictors[i])];
+    const int64_t quantized =
+        QuantizeResidualWithErrorBound(residual, max_error);
+    if (quantized < std::numeric_limits<int32_t>::min() ||
+        quantized > std::numeric_limits<int32_t>::max()) {
+      return JXL_FAILURE("Tree sample residual overflow");
+    }
     uint32_t tok, nbits, bits;
-    HybridUintConfig(4, 1, 2).Encode(PackSigned(v), &tok, &nbits, &bits);
+    HybridUintConfig(4, 1, 2).Encode(
+        PackSigned(static_cast<int32_t>(quantized)), &tok, &nbits, &bits);
     JXL_DASSERT(tok < 256);
     JXL_DASSERT(nbits < 256);
-    ResidualToken token = {static_cast<uint8_t>(tok),
-                           static_cast<uint8_t>(nbits)};
-    residuals[i].push_back(token);
+    sample_tokens[i] = {static_cast<uint8_t>(tok),
+                        static_cast<uint8_t>(nbits)};
+  }
+  for (size_t i = 0; i < predictors.size(); i++) {
+    residuals[i].push_back(sample_tokens[i]);
   }
   for (size_t i = 0; i < num_static_props; ++i) {
     static_props[i].push_back(QuantizeStaticProperty(i, properties[i]));
   }
   for (size_t i = num_static_props; i < props_to_use.size(); i++) {
-    props[i - num_static_props].push_back(QuantizeProperty(i, properties[props_to_use[i]]));
+    props[i - num_static_props].push_back(
+        QuantizeProperty(i, properties[props_to_use[i]]));
   }
   sample_counts.push_back(1);
   num_samples++;
@@ -745,6 +757,7 @@ void TreeSamples::AddSample(pixel_type_w pixel, const Properties &properties,
     for (auto &p : props) p.pop_back();
     sample_counts.pop_back();
   }
+  return true;
 }
 
 void TreeSamples::Swap(size_t a, size_t b) {

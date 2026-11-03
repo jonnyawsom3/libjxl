@@ -93,9 +93,9 @@ struct TreeSamples {
   // adding any sample.
   void PrepareForSamples(size_t extra_num_samples);
   // Add a sample.
-  void AddSample(pixel_type_w pixel, const Properties &properties,
-                 const pixel_type_w *predictions,
-                 uint32_t max_residual_error);
+  Status AddSample(pixel_type_w pixel, const Properties &properties,
+                   const pixel_type_w *predictions,
+                   uint32_t max_error = 0);
   // Pre-cluster property values.
   void PreQuantizeProperties(
       const StaticPropRange &range,

@@ -1624,6 +1624,7 @@ Status ComputeEncodingData(
     bool lossless = cparams.IsLossless();
     if (alpha && !alpha_eci->alpha_associated &&
         frame_header.frame_type == FrameType::kRegularFrame &&
+        cparams.options.near_lossless_error == 0 &&
         !ApplyOverride(cparams.keep_invisible, cparams.IsLossless()) &&
         cparams.ec_resampling == cparams.resampling &&
         !cparams.disable_perceptual_optimizations) {

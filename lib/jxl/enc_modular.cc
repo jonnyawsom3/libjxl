@@ -137,6 +137,20 @@ Status MergeTrees(const std::vector<Tree>& trees,
   return true;
 }
 
+void QuantizeChannel(Channel& ch, const int q) {
+  if (q == 1) return;
+  for (size_t y = 0; y < ch.plane.ysize(); y++) {
+    pixel_type* row = ch.plane.Row(y);
+    for (size_t x = 0; x < ch.plane.xsize(); x++) {
+      if (row[x] < 0) {
+        row[x] = -((-row[x] + q / 2) / q) * q;
+      } else {
+        row[x] = ((row[x] + q / 2) / q) * q;
+      }
+    }
+  }
+}
+
 // convert binary32 float that corresponds to custom [bits]-bit float (with
 // [exp_bits] exponent bits) to a [bits]-bit integer representation that should
 // fit in pixel_type
@@ -450,6 +464,72 @@ Status ModularFrameEncoder::Init(const FrameHeader& frame_header,
   frame_dim_ = frame_header.ToFrameDimensions();
   cparams_ = cparams_orig;
 
+  if (cparams_.options.near_lossless_error != 0) {
+    if (cparams_.options.near_lossless_error > 255) {
+      return JXL_FAILURE("Near-lossless error bound must be in [1..255]");
+    }
+    if (!cparams_.modular_mode ||
+        frame_header.encoding != FrameEncoding::kModular) {
+      return JXL_FAILURE("Near-lossless quantization requires Modular mode");
+    }
+    if (cparams_.butteraugli_distance != 0.0f ||
+        (!cparams_.ec_distance.empty() &&
+         std::any_of(cparams_.ec_distance.begin(), cparams_.ec_distance.end(),
+                     [](float distance) { return distance > 0.0f; }))) {
+      return JXL_FAILURE(
+          "Near-lossless quantization requires distance 0 for all channels");
+    }
+    if (frame_header.color_transform != ColorTransform::kNone ||
+        frame_header.loop_filter.gab ||
+        frame_header.loop_filter.epf_iters != 0 ||
+        !frame_header.chroma_subsampling.Is444()) {
+      return JXL_FAILURE(
+          "Near-lossless quantization requires no color transform, "
+          "Gaborish, EPF, or chroma subsampling");
+    }
+    if ((frame_header.flags &
+         (FrameHeader::kNoise | FrameHeader::kSplines)) != 0) {
+      return JXL_FAILURE(
+          "Near-lossless quantization does not support noise or spline "
+          "post-processing");
+    }
+    if (frame_header.upsampling != 1 ||
+        std::any_of(frame_header.extra_channel_upsampling.begin(),
+                    frame_header.extra_channel_upsampling.end(),
+                    [](uint32_t factor) { return factor != 1; })) {
+      return JXL_FAILURE(
+          "Near-lossless quantization does not support sample resampling");
+    }
+    if (!cparams_.custom_fixed_tree.empty()) {
+      return JXL_FAILURE(
+          "Near-lossless quantization is not compatible with a custom MA tree");
+    }
+    // Keep the quantized error in the original integer sample domain.
+    cparams_.color_transform = ColorTransform::kNone;
+    cparams_.responsive = 0;
+    cparams_.colorspace = 0;
+    cparams_.move_to_front_from_channel = 0;
+    cparams_.resampling = 1;
+    cparams_.ec_resampling = 1;
+    cparams_.already_downsampled = false;
+    cparams_.noise = Override::kOff;
+    cparams_.dots = Override::kOff;
+    cparams_.patches = Override::kOff;
+    cparams_.gaborish = Override::kOff;
+    cparams_.photon_noise_iso = 0.0f;
+    cparams_.manual_noise.clear();
+    cparams_.custom_splines = {};
+    cparams_.channel_colors_pre_transform_percent = 0.0f;
+    cparams_.channel_colors_percent = 0.0f;
+    cparams_.palette_colors = 0;
+    cparams_.lossy_palette = false;
+    cparams_.options.nb_repeats =
+        std::max(cparams_.options.nb_repeats, 0.01f);
+    if (cparams_.options.predictor == kUndefinedPredictor) {
+      cparams_.options.predictor = Predictor::Variable;
+    }
+  }
+
   size_t num_streams =
       ModularStreamId::Num(frame_dim_, frame_header.passes.num_passes);
 
@@ -596,12 +676,33 @@ Status ModularFrameEncoder::Init(const FrameHeader& frame_header,
     }
   }
   cparams_.options.nb_repeats = std::min(1.0f, cparams_.options.nb_repeats);
+  if (cparams_.options.near_lossless_error != 0) {
+    cparams_.options.nb_repeats =
+        std::max(cparams_.options.nb_repeats, 0.01f);
+  }
+
+  if ((cparams_.options.predictor == Predictor::Average0 ||
+       cparams_.options.predictor == Predictor::Average1 ||
+       cparams_.options.predictor == Predictor::Average2 ||
+       cparams_.options.predictor == Predictor::Average3 ||
+       cparams_.options.predictor == Predictor::Average4 ||
+       cparams_.options.predictor == Predictor::Weighted) &&
+      !cparams_.ModularPartIsLossless() &&
+      cparams_.options.near_lossless_error == 0) {
+    // Lossy + Average/Weighted predictors does not work, so switch to default
+    // predictors.
+    cparams_.options.predictor = kUndefinedPredictor;
+  }
 
   if (cparams_.options.predictor == kUndefinedPredictor) {
     // no explicit predictor(s) given, set a good default
-    if ((cparams_.speed_tier <= SpeedTier::kGlacier ||
+    if (cparams_.options.near_lossless_error != 0) {
+      cparams_.options.predictor = Predictor::Variable;
+    } else if ((cparams_.speed_tier <= SpeedTier::kGlacier ||
          cparams_.modular_mode == false) &&
         cparams_.IsLossless() && cparams_.responsive == JXL_FALSE) {
+      // TODO(veluca): allow all predictors that don't break residual
+      // multipliers in lossy mode.
       cparams_.options.predictor = Predictor::Variable;
     } else if (cparams_.responsive || cparams_.lossy_palette) {
       // zero predictor for Squeeze residues and lossy palette indices
@@ -609,10 +710,8 @@ Status ModularFrameEncoder::Init(const FrameHeader& frame_header,
       // common predictors used by Variable in squeezed images, including none.
       cparams_.options.predictor = Predictor::Zero;
     } else if (!cparams_.IsLossless()) {
-      // The residual compander uses unit MA multipliers, so every modular
-      // predictor is valid in lossy mode. Let the MA tree choose per pixel.
-      cparams_.options.predictor =
-          cparams_.modular_mode ? Predictor::Variable : Predictor::Gradient;
+      // If not responsive and lossy. TODO(veluca): use near_lossless instead?
+      cparams_.options.predictor = Predictor::Gradient;
     } else if (cparams_.speed_tier < SpeedTier::kFalcon) {
       // try median and weighted predictor for anything else
       cparams_.options.predictor = Predictor::Best;
@@ -625,6 +724,13 @@ Status ModularFrameEncoder::Init(const FrameHeader& frame_header,
     }
   } else {
     if (cparams_.lossy_palette) cparams_.options.predictor = Predictor::Zero;
+  }
+  if (!cparams_.ModularPartIsLossless() &&
+      cparams_.options.near_lossless_error == 0) {
+    if (cparams_.options.predictor == Predictor::Weighted ||
+        cparams_.options.predictor == Predictor::Variable ||
+        cparams_.options.predictor == Predictor::Best)
+      cparams_.options.predictor = Predictor::Zero;
   }
   tree_splits_.push_back(0);
   if (cparams_.modular_mode == false) {
@@ -646,15 +752,12 @@ Status ModularFrameEncoder::Init(const FrameHeader& frame_header,
   stream_options_.resize(num_streams, cparams_.options);
 
   stream_options_[0] = cparams_.options;
-  // Fixed single-predictor trees are useful for the lossless and VarDCT DC
-  // paths, but would prevent lossy modular mode from using the full predictor
-  // set with residual companding.
-  if (!cparams_.modular_mode || cparams_.IsLossless()) {
-    if (cparams_.speed_tier == SpeedTier::kFalcon) {
-      stream_options_[0].tree_kind = ModularOptions::TreeKind::kWPFixedDC;
-    } else if (cparams_.speed_tier == SpeedTier::kThunder) {
-      stream_options_[0].tree_kind = ModularOptions::TreeKind::kGradientFixedDC;
-    }
+  if (cparams_.options.near_lossless_error != 0) {
+    stream_options_[0].tree_kind = ModularOptions::TreeKind::kLearn;
+  } else if (cparams_.speed_tier == SpeedTier::kFalcon) {
+    stream_options_[0].tree_kind = ModularOptions::TreeKind::kWPFixedDC;
+  } else if (cparams_.speed_tier == SpeedTier::kThunder) {
+    stream_options_[0].tree_kind = ModularOptions::TreeKind::kGradientFixedDC;
   }
   stream_options_[0].histogram_params =
       HistogramParams::ForModular(cparams_, {}, streaming_mode);
@@ -674,6 +777,19 @@ Status ModularFrameEncoder::ComputeEncodingData(
 
   bool groupwise = enc_state->streaming_mode;
 
+  if (cparams_.options.near_lossless_error != 0) {
+    if (metadata.bit_depth.floating_point_sample) {
+      return JXL_FAILURE(
+          "Near-lossless quantization requires integer color samples");
+    }
+    for (const ExtraChannelInfo& info : metadata.extra_channel_info) {
+      if (info.bit_depth.floating_point_sample) {
+        return JXL_FAILURE(
+            "Near-lossless quantization requires integer extra-channel samples");
+      }
+    }
+  }
+
   if (do_color && frame_header.loop_filter.gab && !groupwise) {
     float w = 0.9908511000000001f;
     float weights[3] = {w, w, w};
@@ -682,7 +798,8 @@ Status ModularFrameEncoder::ComputeEncodingData(
 
   if (do_color && metadata.bit_depth.bits_per_sample <= 16 &&
       cparams_.speed_tier < SpeedTier::kCheetah &&
-      cparams_.decoding_speed_tier < 2 && !groupwise) {
+      cparams_.decoding_speed_tier < 2 && !groupwise &&
+      cparams_.options.near_lossless_error == 0) {
     JXL_RETURN_IF_ERROR(FindBestPatchDictionary(
         *color, enc_state, cms, nullptr, aux_out,
         cparams_.color_transform == ColorTransform::kXYB));
@@ -951,7 +1068,11 @@ Status ModularFrameEncoder::ComputeEncodingData(
   }
   JXL_ENSURE(max_bitdepth <= level_max_bitdepth);
 
-  if (!cparams_.ModularPartIsLossless()) {
+  if (cparams_.options.near_lossless_error != 0) {
+    // Near-lossless residuals are quantized directly; keep all MA-tree leaf
+    // multipliers at one so the configured error bound is exact.
+    quants_.clear();
+  } else if (!cparams_.ModularPartIsLossless()) {
     quants_.resize(gi.channel.size(), 1);
     float quantizer = 0.25f;
     if (!cparams_.responsive) {
@@ -1003,9 +1124,7 @@ Status ModularFrameEncoder::ComputeEncodingData(
         }
       }
       if (q < 1) q = 1;
-      // Keep the source samples intact. The quantization is applied to
-      // predictor residuals during modular tokenization, where the encoder
-      // can feed the reconstructed sample back into subsequent predictions.
+      QuantizeChannel(gi.channel[i], q);
       quants_[i] = q;
     }
   }
@@ -1067,32 +1186,6 @@ Status ModularFrameEncoder::ComputeEncodingData(
   JXL_RETURN_IF_ERROR(RunOnPool(pool, 0, stream_params_.size(),
                                 ThreadPool::NoInit, process_row,
                                 "ChooseParams"));
-
-  // Convert the former per-channel quantization step into a maximum
-  // prediction-residual error. It is encoder-only; the decoder simply
-  // reconstructs the residual values written to the bitstream.
-  if (!quants_.empty()) {
-    for (size_t stream_id = 0; stream_id < stream_images_.size();
-         stream_id++) {
-      const Image& image = stream_images_[stream_id];
-      std::vector<uint32_t>& errors =
-          stream_options_[stream_id].max_residual_error;
-      errors.assign(image.channel.size(), 0);
-      for (size_t i = image.nb_meta_channels; i < image.channel.size(); i++) {
-        size_t channel_id =
-            stream_id == 0
-                ? i
-                : gi_channel_[stream_id][i - image.nb_meta_channels];
-        if (channel_id < quants_.size()) {
-          errors[i] = quants_[channel_id] / 2;
-        }
-      }
-    }
-    // These factors used to be serialized in MA leaves as exact multipliers.
-    // Residual companding is not a multiple-of-N transform, so ComputeTree
-    // must not use them to build MA leaf multipliers.
-  }
-
   {
     // Clear out channels that have been copied to groups.
     Image& full_image = stream_images_[0];
@@ -1113,14 +1206,7 @@ Status ModularFrameEncoder::ComputeEncodingData(
 
 Status ModularFrameEncoder::ComputeTree(ThreadPool* pool) {
   std::vector<ModularMultiplierInfo> multiplier_info;
-  const bool use_residual_quantization = std::any_of(
-      stream_options_.begin(), stream_options_.end(),
-      [](const ModularOptions& options) {
-        return std::any_of(options.max_residual_error.begin(),
-                           options.max_residual_error.end(),
-                           [](uint32_t error) { return error != 0; });
-      });
-  if (!quants_.empty() && !use_residual_quantization) {
+  if (!quants_.empty()) {
     for (uint32_t stream_id = 0; stream_id < stream_images_.size();
          stream_id++) {
       // skip non-modular stream_ids
@@ -1179,7 +1265,8 @@ Status ModularFrameEncoder::ComputeTree(ThreadPool* pool) {
   if (!cparams_.custom_fixed_tree.empty()) {
     tree_ = cparams_.custom_fixed_tree;
   } else if (cparams_.speed_tier < SpeedTier::kFalcon ||
-             !cparams_.modular_mode) {
+             !cparams_.modular_mode ||
+             cparams_.options.near_lossless_error != 0) {
     // Avoid creating a tree with leaves that don't correspond to any pixels.
     std::vector<size_t> useful_splits;
     useful_splits.reserve(tree_splits_.size());
@@ -1570,7 +1657,7 @@ int QuantizeWP(const int32_t* qrow, size_t onerow, size_t c, size_t x, size_t y,
   } else {
     residual = std::round(svalue);
   }
-  residual = QuantizeModularResidual(residual, 1);
+  if (residual > 2 || residual < -2) residual = std::round(svalue * 0.5f) * 2;
   return residual + pred.guess;
 }
 
@@ -1582,7 +1669,7 @@ int QuantizeGradient(const int32_t* qrow, size_t onerow, size_t c, size_t x,
   svalue -= pred.guess;
   if (svalue > -q_deadzone && svalue < q_deadzone) svalue = 0;
   int residual = std::round(svalue);
-  residual = QuantizeModularResidual(residual, 1);
+  if (residual > 2 || residual < -2) residual = std::round(svalue * 0.5f) * 2;
   return residual + pred.guess;
 }
 

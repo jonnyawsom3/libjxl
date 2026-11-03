@@ -453,6 +453,13 @@ struct CompressArgs {
         &modular_group_size, &ParseInt64, 4);
 
     cmdline->AddOptionValue(
+        '\0', "modular_near_lossless", "ERROR",
+        "Enable predictor-residual near-lossless coding in Modular mode. "
+        "0 disables it; 1..255 is the maximum absolute sample error. "
+        "This selects Modular mode and distance 0; output is still lossy.",
+        &modular_near_lossless, &ParseInt64, 4);
+
+    cmdline->AddOptionValue(
         'P', "modular_predictor", "0..15",
         "Predictor(s) to use. 0 = zero. 1 = left. 2 = top. 3 = avg0. 4 = "
         "select. 5 = gradient.\n"
@@ -565,6 +572,7 @@ struct CompressArgs {
   int64_t center_x = -1;
   int64_t center_y = -1;
   int64_t modular_group_size = -1;
+  int64_t modular_near_lossless = 0;
   int64_t modular_predictor = -1;
   int64_t modular_colorspace = -1;
   float modular_channel_colors_global_percent = -1.f;
@@ -601,6 +609,10 @@ const char* ModeFromArgs(const CompressArgs& args) {
 
 std::string DistanceFromArgs(const CompressArgs& args) {
   char buf[100];
+  if (args.modular_near_lossless > 0) {
+    return "near-lossless (max error " +
+           std::to_string(args.modular_near_lossless) + ")";
+  }
   if (FROM_JXL_BOOL(args.lossless_jpeg)) {
     snprintf(buf, sizeof(buf), "lossless transcode");
   } else if (args.distance == 0) {
@@ -706,6 +718,30 @@ void SetDistanceFromFlags(CommandLineParser* cmdline, CompressArgs* args,
       exit(EXIT_FAILURE);
     }
     args->distance = JxlEncoderDistanceFromQuality(args->quality);
+    distance_set = true;
+  }
+
+  if (args->modular_near_lossless < 0 || args->modular_near_lossless > 255) {
+    std::cerr << "Invalid --modular_near_lossless value: expected 0..255.\n";
+    exit(EXIT_FAILURE);
+  }
+  if (args->modular_near_lossless > 0) {
+    if (args->modular == jxl::Override::kOff) {
+      std::cerr << "--modular_near_lossless requires --modular=1.\n";
+      exit(EXIT_FAILURE);
+    }
+    if (distance_set && args->distance != 0.0) {
+      std::cerr << "--modular_near_lossless requires --distance=0.\n";
+      exit(EXIT_FAILURE);
+    }
+    if (alpha_distance_set && args->alpha_distance != 0.0) {
+      std::cerr << "--modular_near_lossless requires --alpha_distance=0.\n";
+      exit(EXIT_FAILURE);
+    }
+    args->modular = jxl::Override::kOn;
+    args->distance = 0.0;
+    args->alpha_distance = 0.0;
+    args->lossless_jpeg = JXL_FALSE;
     distance_set = true;
   }
 
@@ -873,6 +909,11 @@ void ProcessFlags(const jxl::extras::Codec codec,
       JXL_ENC_FRAME_SETTING_MODULAR_GROUP_SIZE, params,
       [](int64_t x) { return (-1 <= x && x <= 3); },
       "Valid range is {-1, 0, 1, 2, 3}.");
+  ProcessFlag<int64_t>(
+      "modular_near_lossless", args->modular_near_lossless,
+      JXL_ENC_FRAME_SETTING_MODULAR_NEAR_LOSSLESS, params,
+      [](int64_t x) { return (0 <= x && x <= 255); },
+      "Valid range is [0, 255].");
   ProcessFlag<int64_t>(
       "modular_predictor", args->modular_predictor,
       JXL_ENC_FRAME_SETTING_MODULAR_PREDICTOR, params,

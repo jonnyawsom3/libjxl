@@ -128,6 +128,7 @@ struct CompressParams {
   bool IsLossless() const { return modular_mode && ModularPartIsLossless(); }
 
   bool ModularPartIsLossless() const {
+    if (options.near_lossless_error != 0) return false;
     if (modular_mode) {
       // YCbCr is also considered lossless here since it's intended for
       // source material that is already YCbCr (we don't do the fwd transform)

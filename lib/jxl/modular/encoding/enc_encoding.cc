@@ -7,12 +7,10 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
-#include <memory>
 #include <queue>
 #include <utility>
 #include <vector>
@@ -45,358 +43,6 @@ namespace {
 // Plot tree (if enabled) and predictor usage map.
 constexpr bool kWantDebug = true;
 // constexpr bool kPrintTree = false;
-
-// Encoder-only residual shaping model. Modular's final ANS pass chooses a
-// HybridUint configuration for each clustered histogram, then codes the token
-// with ANS and the remaining bits verbatim. This model tracks the same token /
-// extra-bit split for representative configurations, chooses a global rate
-// proxy periodically, and uses causal context-local symbol frequencies. The
-// final ANS pass may choose different configurations after context clustering;
-// this model is a rate proxy, not a replacement for BuildAndEncodeHistograms.
-class ResidualEntropyModel {
- public:
-  explicit ResidualEntropyModel(const HistogramParams& params) {
-    using Method = HistogramParams::HybridUintMethod;
-    if (!params.streaming_mode &&
-        params.uint_method == Method::kBest) {
-      // Keep the candidate set in sync with ChooseUintConfigs() in
-      // enc_ans.cc, including its near-lossless and direct-coding choices.
-      uint_configs_ = {
-          HybridUintConfig(4, 2, 0),  // default
-          HybridUintConfig(4, 1, 0),  // less precise
-          HybridUintConfig(4, 2, 1),  // add sign
-          HybridUintConfig(4, 2, 2),  // add sign + parity
-          HybridUintConfig(4, 1, 2),  // add parity, less MSB
-          HybridUintConfig(5, 2, 0), HybridUintConfig(5, 1, 0),
-          HybridUintConfig(5, 2, 1), HybridUintConfig(5, 2, 2),
-          HybridUintConfig(5, 1, 2),
-          HybridUintConfig(3, 2, 0), HybridUintConfig(3, 1, 0),
-          HybridUintConfig(3, 2, 1), HybridUintConfig(3, 1, 2),
-          HybridUintConfig(4, 1, 3),  // near-lossless
-          HybridUintConfig(5, 1, 4), HybridUintConfig(5, 2, 3),
-          HybridUintConfig(6, 1, 5), HybridUintConfig(6, 2, 4),
-          HybridUintConfig(6, 0, 0),
-          HybridUintConfig(0, 0, 0),  // variable length uint
-          HybridUintConfig(2, 0, 1),  // context map
-          HybridUintConfig(7, 0, 0), HybridUintConfig(8, 0, 0),
-          HybridUintConfig(9, 0, 0), HybridUintConfig(10, 0, 0),
-          HybridUintConfig(11, 0, 0), HybridUintConfig(12, 0, 0)};
-    } else if (!params.streaming_mode &&
-               params.uint_method == Method::kFast) {
-      // Keep in sync with the fast subset in ChooseUintConfigs().
-      uint_configs_ = {HybridUintConfig(4, 2, 0),
-                       HybridUintConfig(4, 1, 2),
-                       HybridUintConfig(0, 0, 0),
-                       HybridUintConfig(2, 0, 1)};
-    } else {
-      // Fixed configuration (including streaming mode).
-      uint_configs_.push_back(params.UintConfig());
-    }
-    config_stats_.resize(uint_configs_.size());
-  }
-
-  int32_t Quantize(uint32_t context, int32_t residual, pixel_type_w prediction,
-                   uint32_t max_error) const {
-    if (max_error == 0 || (residual >= -2 && residual <= 2)) {
-      return residual;
-    }
-    const int32_t baseline = static_cast<int32_t>(
-        QuantizeModularResidual(residual, max_error));
-    const ContextStats* local =
-        context < contexts_.size() ? contexts_[context].get() : nullptr;
-    if (config_stats_[active_config_].total < 16) return baseline;
-
-    std::array<int32_t, 16> candidates{};
-    size_t num_candidates = 0;
-    const int64_t lower = static_cast<int64_t>(residual) - max_error;
-    const int64_t upper = static_cast<int64_t>(residual) + max_error;
-    auto add_candidate = [&](int64_t value) {
-      if (value < std::numeric_limits<int32_t>::min() ||
-          value > std::numeric_limits<int32_t>::max() || value < lower ||
-          value > upper ||
-          prediction + value < std::numeric_limits<pixel_type>::min() ||
-          prediction + value > std::numeric_limits<pixel_type>::max()) {
-        return;
-      }
-      const int32_t candidate = static_cast<int32_t>(value);
-      for (size_t i = 0; i < num_candidates; i++) {
-        if (candidates[i] == candidate) return;
-      }
-      if (num_candidates < candidates.size()) {
-        candidates[num_candidates++] = candidate;
-      }
-    };
-
-    // Keep both the source residual and the dead-zone compander's choice.
-    // Other candidates include zero, small common residuals, and values that
-    // have occurred frequently in this context or globally.
-    add_candidate(residual);
-    add_candidate(baseline);
-    add_candidate(0);
-    for (int32_t value = -2; value <= 2; value++) add_candidate(value);
-    if (local != nullptr) {
-      for (const FrequentValue& value : local->frequent_values) {
-        if (value.count != 0) add_candidate(value.value);
-      }
-    }
-    for (const FrequentValue& value : global_frequent_values_) {
-      if (value.count != 0) add_candidate(value.value);
-    }
-
-    int32_t best = baseline;
-    double best_score = TokenScore(context, baseline);
-    int64_t best_error = std::abs(static_cast<int64_t>(baseline) - residual);
-    for (size_t i = 0; i < num_candidates; i++) {
-      const int32_t candidate = candidates[i];
-      const double score = TokenScore(context, candidate);
-      const int64_t error =
-          std::abs(static_cast<int64_t>(candidate) - residual);
-      if (score > best_score + 1e-15 ||
-          (std::abs(score - best_score) <= 1e-15 && error < best_error) ||
-          (std::abs(score - best_score) <= 1e-15 && error == best_error &&
-           std::abs(static_cast<int64_t>(candidate)) <
-               std::abs(static_cast<int64_t>(best)))) {
-        best = candidate;
-        best_score = score;
-        best_error = error;
-      }
-    }
-    return best;
-  }
-
-  void Update(uint32_t context, int32_t residual) {
-    // Sample alternative HybridUint configurations every fourth symbol. The
-    // active configuration is still checked for every residual so an unseen
-    // large value cannot leave the model using an invalid ANS alphabet.
-    const bool sample_configs = (updates_ & 3) == 0;
-    if (sample_configs) {
-      for (size_t i = 0; i < uint_configs_.size(); i++) {
-        ConfigStats& stats = config_stats_[i];
-        if (!stats.valid) continue;
-        uint32_t token, nbits, bits;
-        uint_configs_[i].Encode(PackSigned(residual), &token, &nbits, &bits);
-        if ((token | uint_configs_[i].LsbMask()) >=
-            ANS_MAX_ALPHABET_SIZE) {
-          stats.valid = false;
-          continue;
-        }
-        Increment(&stats.counts[token]);
-        Increment(&stats.total);
-        Increment(&stats.extra_bits, nbits);
-      }
-      if (!config_stats_[active_config_].valid) ReestimateConfig();
-    }
-
-    // Keep a bounded set of context-local heavy hitters for the active
-    // configuration. This avoids a 256-bin allocation for every MA leaf.
-    uint32_t token, nbits, bits;
-    uint_configs_[active_config_].Encode(PackSigned(residual), &token, &nbits,
-                                         &bits);
-    if ((token | uint_configs_[active_config_].LsbMask()) >=
-        ANS_MAX_ALPHABET_SIZE) {
-      config_stats_[active_config_].valid = false;
-      ReestimateConfig();
-      uint_configs_[active_config_].Encode(PackSigned(residual), &token,
-                                           &nbits, &bits);
-    }
-    ContextStats* local = nullptr;
-    if (token < ANS_MAX_ALPHABET_SIZE) {
-      if (context >= contexts_.size()) contexts_.resize(context + 1);
-      if (contexts_[context] == nullptr) {
-        contexts_[context].reset(new ContextStats);
-      }
-      local = contexts_[context].get();
-      local->UpdateToken(token);
-      Increment(&local->total);
-    }
-    TrackValue(residual, &global_frequent_values_);
-    if (local != nullptr) {
-      TrackValue(residual, &local->frequent_values);
-    }
-
-    ++updates_;
-    if (uint_configs_.size() > 1 &&
-        (updates_ == kInitialConfigSample ||
-         updates_ % kReestimateInterval == 0)) {
-      ReestimateConfig();
-    }
-  }
-
- private:
-  static constexpr size_t kTrackedValues = 3;
-  static constexpr uint64_t kContextPrior = 16;
-  static constexpr uint64_t kInitialConfigSample = 512;
-  static constexpr uint64_t kReestimateInterval = 4096;
-  static constexpr double kConfigSampleScale = 0.25;
-
-  struct FrequentValue {
-    int32_t value = 0;
-    uint32_t count = 0;
-  };
-
-  struct ContextStats {
-    struct SymbolCount {
-      uint8_t token = 0;
-      uint32_t count = 0;
-    };
-    static constexpr size_t kTrackedTokens = 8;
-    std::array<SymbolCount, kTrackedTokens> counts{};
-    uint64_t total = 0;
-    std::array<FrequentValue, kTrackedValues> frequent_values{};
-
-    uint64_t TokenCount(uint32_t token) const {
-      for (const SymbolCount& entry : counts) {
-        if (entry.count != 0 && entry.token == token) return entry.count;
-      }
-      return 0;
-    }
-
-    void UpdateToken(uint32_t token) {
-      for (SymbolCount& entry : counts) {
-        if (entry.count != 0 && entry.token == token) {
-          if (entry.count != std::numeric_limits<uint32_t>::max()) {
-            ++entry.count;
-          }
-          return;
-        }
-      }
-      SymbolCount* least = &counts[0];
-      for (SymbolCount& entry : counts) {
-        if (entry.count == 0) {
-          entry.token = static_cast<uint8_t>(token);
-          entry.count = 1;
-          return;
-        }
-        if (entry.count < least->count) least = &entry;
-      }
-      // Space-Saving replacement: the new token inherits the previous
-      // minimum count plus one, retaining a bounded heavy-hitter sketch.
-      least->token = static_cast<uint8_t>(token);
-      if (least->count != std::numeric_limits<uint32_t>::max()) {
-        ++least->count;
-      }
-    }
-  };
-
-  struct ConfigStats {
-    std::array<uint64_t, ANS_MAX_ALPHABET_SIZE> counts{};
-    uint64_t total = 0;
-    uint64_t extra_bits = 0;
-    bool valid = true;
-  };
-
-  static void Increment(uint32_t* value) {
-    if (*value != std::numeric_limits<uint32_t>::max()) ++*value;
-  }
-  static void Increment(uint64_t* value) {
-    if (*value != std::numeric_limits<uint64_t>::max()) ++*value;
-  }
-  static void Increment(uint64_t* value, uint32_t amount) {
-    const uint64_t max = std::numeric_limits<uint64_t>::max();
-    *value = amount > max - *value ? max : *value + amount;
-  }
-
-  static void TrackValue(
-      int32_t value,
-      std::array<FrequentValue, kTrackedValues>* frequent_values) {
-    for (FrequentValue& entry : *frequent_values) {
-      if (entry.count != 0 && entry.value == value) {
-        Increment(&entry.count);
-        return;
-      }
-    }
-    FrequentValue* least = &(*frequent_values)[0];
-    for (FrequentValue& entry : *frequent_values) {
-      if (entry.count == 0) {
-        entry.value = value;
-        entry.count = 1;
-        return;
-      }
-      if (entry.count < least->count) least = &entry;
-    }
-    least->value = value;
-    if (least->count != std::numeric_limits<uint32_t>::max()) ++least->count;
-  }
-
-  double ConfigRateCost(size_t index) const {
-    const ConfigStats& stats = config_stats_[index];
-    if (!stats.valid || stats.total == 0) {
-      return std::numeric_limits<double>::infinity();
-    }
-    double cost = static_cast<double>(stats.extra_bits);
-    for (uint64_t count : stats.counts) {
-      if (count == 0) continue;
-      const double probability =
-          static_cast<double>(count) / static_cast<double>(stats.total);
-      cost -= static_cast<double>(count) * std::log2(probability);
-    }
-    const HybridUintConfig& config = uint_configs_[index];
-    // Match the per-histogram signalling terms used by ChooseUintConfigs().
-    cost += CeilLog2Nonzero(config.split_exponent + 1);
-    cost += CeilLog2Nonzero(config.split_exponent - config.msb_in_token + 1);
-    return cost;
-  }
-
-  void ReestimateConfig() {
-    size_t best_index = active_config_;
-    double best_cost = ConfigRateCost(best_index);
-    for (size_t i = 0; i < uint_configs_.size(); i++) {
-      if (i == active_config_) continue;
-      const double cost = ConfigRateCost(i);
-      if (cost < best_cost) {
-        best_cost = cost;
-        best_index = i;
-      }
-    }
-    if (best_index != active_config_) {
-      active_config_ = best_index;
-      contexts_.clear();
-    }
-  }
-
-  double TokenScore(uint32_t context, int32_t residual) const {
-    const ConfigStats& global = config_stats_[active_config_];
-    uint32_t token, nbits, bits;
-    uint_configs_[active_config_].Encode(PackSigned(residual), &token, &nbits,
-                                         &bits);
-    if (!global.valid ||
-        (token | uint_configs_[active_config_].LsbMask()) >=
-            ANS_MAX_ALPHABET_SIZE) {
-      return 0.0;
-    }
-    const ContextStats* local =
-        context < contexts_.size() ? contexts_[context].get() : nullptr;
-    const uint64_t local_count =
-        local == nullptr ? 0 : local->TokenCount(token);
-    const uint64_t local_total = local == nullptr ? 0 : local->total;
-    // Global configuration statistics are sampled one in four symbols,
-    // whereas context totals are exact. Scale the former before subtracting
-    // this context so the prior has the same effective sample population.
-    const double global_total = global.total / kConfigSampleScale;
-    const double global_count = global.counts[token] / kConfigSampleScale;
-    const double other_total = std::max(
-        0.0, global_total - static_cast<double>(local_total));
-    const double other_count = std::max(
-        0.0, global_count - static_cast<double>(local_count));
-    const double global_probability =
-        (other_count + 0.5) /
-        (other_total + 0.5 * ANS_MAX_ALPHABET_SIZE);
-    const double probability =
-        (static_cast<double>(local_count) + kContextPrior * global_probability) /
-        (static_cast<double>(local_total) + kContextPrior);
-    // Maximizing P(token | context) * 2^-extra_bits is equivalent to
-    // minimizing -log2(P) + extra bits, but avoids a logarithm per candidate.
-    return std::ldexp(std::max(probability, 1e-12),
-                      -static_cast<int>(nbits));
-  }
-
-  std::vector<HybridUintConfig> uint_configs_;
-  std::vector<ConfigStats> config_stats_;
-  std::vector<std::unique_ptr<ContextStats>> contexts_;
-  std::array<FrequentValue, kTrackedValues> global_frequent_values_{};
-  size_t active_config_ = 0;
-  uint64_t updates_ = 0;
-};
 
 inline std::array<uint8_t, 3> PredictorColor(Predictor p) {
   switch (p) {
@@ -456,19 +102,14 @@ Tree MakeFixedTree(int property, const std::vector<int32_t> &cutoffs,
   return tree;
 }
 
-Status GatherTreeData(const Image &image, Image *shadow_image,
-                      pixel_type chan, size_t group_id,
+Status GatherTreeData(const Image &image, pixel_type chan, size_t group_id,
                       const weighted::Header &wp_header,
                       const ModularOptions &options, TreeSamples &tree_samples,
                       size_t *total_pixels) {
   const Channel &channel = image.channel[chan];
-  Channel *shadow_channel =
-      shadow_image == nullptr ? nullptr : &shadow_image->channel[chan];
-  const Channel &predictor_channel =
-      shadow_channel == nullptr ? channel : *shadow_channel;
-  const Image &predictor_image =
-      shadow_image == nullptr ? image : *shadow_image;
   JxlMemoryManager *memory_manager = channel.memory_manager();
+  const uint32_t max_error =
+      chan >= image.nb_meta_channels ? options.near_lossless_error : 0;
 
   JXL_DEBUG_V(7, "Learning %" PRIuS "x%" PRIuS " channel %d", channel.w,
               channel.h, chan);
@@ -478,7 +119,7 @@ Status GatherTreeData(const Image &image, Image *shadow_image,
   Properties properties(kNumNonrefProperties +
                         kExtraPropsPerChannel * options.max_properties);
   double pixel_fraction = std::min(1.0f, options.nb_repeats);
-  // A fraction of 0 is used to disable learning entirely.
+  // a fraction of 0 is used to disable learning entirely.
   if (pixel_fraction > 0) {
     pixel_fraction = std::max(pixel_fraction,
                               std::min(1.0, 1024.0 / (channel.w * channel.h)));
@@ -507,13 +148,7 @@ Status GatherTreeData(const Image &image, Image *shadow_image,
   weighted::State wp_state(wp_header, channel.w, channel.h);
   tree_samples.PrepareForSamples(pixel_fraction * channel.h * channel.w + 64);
   const bool multiple_predictors = tree_samples.NumPredictors() != 1;
-  const uint32_t max_residual_error =
-      chan < options.max_residual_error.size()
-          ? options.max_residual_error[chan]
-          : 0;
-
-  auto compute_sample = [&](const pixel_type *source_row, const pixel_type *p,
-                            size_t x, size_t y) {
+  auto compute_sample = [&](const pixel_type *p, size_t x, size_t y) -> Status {
     pixel_type_w pred[kNumModularPredictors];
     if (multiple_predictors) {
       PredictLearnAll(&properties, channel.w, p + x, onerow, x, y, references,
@@ -527,27 +162,23 @@ Status GatherTreeData(const Image &image, Image *shadow_image,
     }
     (*total_pixels)++;
     if (use_sample()) {
-      tree_samples.AddSample(source_row[x], properties, pred,
-                             max_residual_error);
+      JXL_RETURN_IF_ERROR(tree_samples.AddSample(p[x], properties, pred,
+                                                 max_error));
     }
-    // When learning from a shadow image, p[x] is already the exact value the
-    // decoder sees. During the initial pass it is simply the source sample.
     wp_state.UpdateErrors(p[x], x, y, channel.w);
+    return true;
   };
 
   for (size_t y = 0; y < channel.h; y++) {
-    const pixel_type *JXL_RESTRICT source_row = channel.Row(y);
-    const pixel_type *JXL_RESTRICT p =
-        shadow_channel == nullptr ? source_row : shadow_channel->Row(y);
-    PrecomputeReferences(predictor_channel, y, predictor_image, chan,
-                         &references);
+    const pixel_type *JXL_RESTRICT p = channel.Row(y);
+    PrecomputeReferences(channel, y, image, chan, &references);
     InitPropsRow(&properties, static_props, y);
 
     // TODO(veluca): avoid computing WP if we don't use its property or
     // predictions.
     if (y > 1 && channel.w > 8 && references.w == 0) {
       for (size_t x = 0; x < 2; x++) {
-        compute_sample(source_row, p, x, y);
+        JXL_RETURN_IF_ERROR(compute_sample(p, x, y));
       }
       for (size_t x = 2; x < channel.w - 2; x++) {
         pixel_type_w pred[kNumModularPredictors];
@@ -563,119 +194,17 @@ Status GatherTreeData(const Image &image, Image *shadow_image,
         }
         (*total_pixels)++;
         if (use_sample()) {
-          tree_samples.AddSample(source_row[x], properties, pred,
-                                 max_residual_error);
+          JXL_RETURN_IF_ERROR(tree_samples.AddSample(p[x], properties, pred,
+                                                     max_error));
         }
         wp_state.UpdateErrors(p[x], x, y, channel.w);
       }
       for (size_t x = channel.w - 2; x < channel.w; x++) {
-        compute_sample(source_row, p, x, y);
+        JXL_RETURN_IF_ERROR(compute_sample(p, x, y));
       }
     } else {
       for (size_t x = 0; x < channel.w; x++) {
-        compute_sample(source_row, p, x, y);
-      }
-    }
-  }
-  return true;
-}
-
-// Produces the encoder-side image that the decoder will reconstruct using a
-// provisional MA tree. This is deliberately a separate pass: property
-// pre-quantisation and candidate-predictor training must both observe the same
-// reconstructed samples, including previous-channel MA properties and WP
-// error feedback. It uses the same residual-shaping algorithm/config model as
-// final tokenization, although the provisional tree gives it an approximate
-// first-pass context sequence.
-Status BuildNearLosslessShadowImage(const Image &image, Image *shadow_image,
-                                    const ModularOptions &options,
-                                    const Tree &global_tree,
-                                    size_t group_id,
-                                    ResidualEntropyModel *residual_model) {
-  if (options.zero_tokens) return true;
-
-  weighted::Header wp_header;
-  Bundle::Init(&wp_header);
-  if (PredictorHasWeighted(options.predictor)) {
-    weighted::PredictorMode(options.wp_mode, &wp_header);
-  }
-
-  for (size_t c = 0; c < image.channel.size(); c++) {
-    if (c >= image.nb_meta_channels &&
-        (image.channel[c].w > options.max_chan_size ||
-         image.channel[c].h > options.max_chan_size)) {
-      break;
-    }
-    const Channel &source_channel = image.channel[c];
-    Channel &reconstructed_channel = shadow_image->channel[c];
-    if (!source_channel.w || !source_channel.h) continue;
-
-    const std::array<pixel_type, kNumStaticProperties> static_props = {
-        {static_cast<pixel_type>(c), static_cast<int>(group_id)}};
-    bool use_wp;
-    bool wp_only;
-    bool gradient_only;
-    size_t num_props;
-    FlatTree tree = FilterTree(global_tree, static_props, &num_props, &use_wp,
-                               &wp_only, &gradient_only);
-    MATreeLookup tree_lookup(tree);
-    Properties properties(num_props);
-    JXL_ASSIGN_OR_RETURN(
-        Channel references,
-        Channel::Create(source_channel.memory_manager(),
-                        properties.size() - kNumNonrefProperties,
-                        source_channel.w));
-    weighted::State wp_state(wp_header, source_channel.w, source_channel.h);
-    const ptrdiff_t onerow = reconstructed_channel.plane.PixelsPerRow();
-    const uint32_t max_residual_error =
-        c < options.max_residual_error.size()
-            ? options.max_residual_error[c]
-            : 0;
-
-    for (size_t y = 0; y < source_channel.h; y++) {
-      const pixel_type *JXL_RESTRICT source_row = source_channel.Row(y);
-      pixel_type *JXL_RESTRICT reconstructed_row =
-          reconstructed_channel.Row(y);
-      PrecomputeReferences(reconstructed_channel, y, *shadow_image, c,
-                           &references);
-      InitPropsRow(&properties, static_props, y);
-      for (size_t x = 0; x < source_channel.w; x++) {
-        PredictionResult prediction =
-            use_wp ? PredictTreeWP(&properties, source_channel.w,
-                                   reconstructed_row + x, onerow, x, y,
-                                   tree_lookup, references, &wp_state)
-                   : PredictTreeNoWP(&properties, source_channel.w,
-                                     reconstructed_row + x, onerow, x, y,
-                                     tree_lookup, references);
-        if (prediction.multiplier != 1) {
-          return JXL_FAILURE(
-              "Near-lossless MA-tree refinement requires unit multipliers");
-        }
-        if (prediction.guess < std::numeric_limits<pixel_type>::min() ||
-            prediction.guess > std::numeric_limits<pixel_type>::max()) {
-          return JXL_FAILURE("Prediction overflow during MA-tree refinement");
-        }
-        int32_t residual32;
-        if (SubOverflow(source_row[x],
-                        static_cast<pixel_type>(prediction.guess), residual32)) {
-          return JXL_FAILURE("Residual overflow during MA-tree refinement");
-        }
-        const int32_t quantized_residual = residual_model->Quantize(
-            prediction.context, residual32, prediction.guess,
-            max_residual_error);
-        residual_model->Update(prediction.context, quantized_residual);
-        const pixel_type_w reconstructed =
-            prediction.guess + quantized_residual;
-        if (reconstructed < std::numeric_limits<pixel_type>::min() ||
-            reconstructed > std::numeric_limits<pixel_type>::max()) {
-          return JXL_FAILURE(
-              "Reconstructed sample overflow during MA-tree refinement");
-        }
-        reconstructed_row[x] = static_cast<pixel_type>(reconstructed);
-        if (use_wp) {
-          wp_state.UpdateErrors(reconstructed_row[x], x, y,
-                                source_channel.w);
-        }
+        JXL_RETURN_IF_ERROR(compute_sample(p, x, y));
       }
     }
   }
@@ -711,14 +240,12 @@ StatusOr<Tree> LearnTree(
   return tree;
 }
 
-Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
+Status EncodeModularChannelMAANS(Image &image, pixel_type chan,
                                  const weighted::Header &wp_header,
                                  const Tree &global_tree, Token **tokenpp,
                                  size_t group_id, bool skip_encoder_fast_path,
-                                 Image *reconstructed_image,
-                                 ResidualEntropyModel *residual_model,
-                                 uint32_t max_residual_error) {
-  const Channel &channel = image.channel[chan];
+                                 uint32_t near_lossless_error) {
+  Channel &channel = image.channel[chan];
   JxlMemoryManager *memory_manager = channel.memory_manager();
   Token *tokenp = *tokenpp;
   JXL_ENSURE(channel.w != 0 && channel.h != 0);
@@ -757,84 +284,64 @@ Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
     is_gradient_only = TreeToLookupTable(tree, *tree_lut);
   }
 
-  // Near-lossless modular encoding uses a shadow image containing exactly the
-  // samples the decoder will reconstruct. All predictor inputs, WP error
-  // feedback, and previous-channel MA properties must come from this image;
-  // otherwise the encoder and decoder would select different predictions or
-  // MA contexts after the first quantized sample.
-  if (reconstructed_image != nullptr) {
-    Channel &reconstructed_channel = reconstructed_image->channel[chan];
-    const ptrdiff_t onerow = reconstructed_channel.plane.PixelsPerRow();
+  if (near_lossless_error != 0) {
+    const ptrdiff_t onerow = channel.plane.PixelsPerRow();
     Properties properties(num_props);
     JXL_ASSIGN_OR_RETURN(
         Channel references,
         Channel::Create(memory_manager,
-                        properties.size() - kNumNonrefProperties,
-                        channel.w));
+                        properties.size() - kNumNonrefProperties, channel.w));
     weighted::State wp_state(wp_header, channel.w, channel.h);
+    const bool use_weighted = use_wp;
     for (size_t y = 0; y < channel.h; y++) {
-      const pixel_type *JXL_RESTRICT source_row = channel.Row(y);
-      pixel_type *JXL_RESTRICT reconstructed_row =
-          reconstructed_channel.Row(y);
-      PrecomputeReferences(reconstructed_channel, y, *reconstructed_image,
-                           chan, &references);
+      pixel_type *JXL_RESTRICT p = channel.Row(y);
+      PrecomputeReferences(channel, y, image, chan, &references);
       InitPropsRow(&properties, static_props, y);
+      float *pred_img_row[3];
+      if (kWantDebug) {
+        for (size_t c = 0; c < 3; c++) {
+          pred_img_row[c] = predictor_img.PlaneRow(c, y);
+        }
+      }
       for (size_t x = 0; x < channel.w; x++) {
-        PredictionResult result =
-            use_wp ? PredictTreeWP(&properties, channel.w,
-                                   reconstructed_row + x, onerow, x, y,
-                                   tree_lookup, references, &wp_state)
-                   : PredictTreeNoWP(&properties, channel.w,
-                                     reconstructed_row + x, onerow, x, y,
-                                     tree_lookup, references);
-
-        // The regular modular multiplier describes exact residual scaling.
-        // The near-lossless compander is not a multiple-of-N quantizer, so it
-        // is only compatible with unit multipliers (the normal near-lossless
-        // path deliberately does not install lossy multiplier ranges).
-        if (result.multiplier != 1) {
+        PredictionResult res =
+            use_weighted
+                ? PredictTreeWP(&properties, channel.w, p + x, onerow, x, y,
+                                tree_lookup, references, &wp_state)
+                : PredictTreeNoWP(&properties, channel.w, p + x, onerow, x, y,
+                                  tree_lookup, references);
+        if (res.multiplier != 1) {
           return JXL_FAILURE(
-              "Near-lossless modular residual quantization requires unit MA "
-              "multipliers");
+              "Near-lossless residual coding requires MA-tree multiplier 1");
         }
-
-        if (result.guess < std::numeric_limits<pixel_type>::min() ||
-            result.guess > std::numeric_limits<pixel_type>::max()) {
-          return JXL_FAILURE("Prediction overflow");
+        if (kWantDebug) {
+          for (size_t c = 0; c < 3; c++) {
+            pred_img_row[c][x] = PredictorColor(res.predictor)[c];
+          }
         }
-        int32_t residual32;
-        if (SubOverflow(source_row[x], static_cast<pixel_type>(result.guess),
-                        residual32)) {
-          return JXL_FAILURE("Residual overflow");
+        const pixel_type_w residual = static_cast<pixel_type_w>(p[x]) -
+                                      static_cast<pixel_type_w>(res.guess);
+        const int64_t quantized_residual =
+            QuantizeResidualWithErrorBound(residual, near_lossless_error);
+        if (quantized_residual < std::numeric_limits<int32_t>::min() ||
+            quantized_residual > std::numeric_limits<int32_t>::max()) {
+          return JXL_FAILURE("Near-lossless residual overflow");
         }
-        pixel_type_w residual = residual_model != nullptr
-                                    ? residual_model->Quantize(
-                                          result.context, residual32,
-                                          result.guess, max_residual_error)
-                                    : QuantizeModularResidual(
-                                          residual32, max_residual_error);
-        pixel_type_w reconstructed_value = result.guess + residual;
-        if (reconstructed_value < std::numeric_limits<pixel_type>::min() ||
-            reconstructed_value > std::numeric_limits<pixel_type>::max()) {
-          return JXL_FAILURE("Reconstructed sample overflow");
+        const int64_t reconstructed =
+            static_cast<int64_t>(res.guess) + quantized_residual;
+        if (reconstructed < std::numeric_limits<pixel_type>::min() ||
+            reconstructed > std::numeric_limits<pixel_type>::max()) {
+          return JXL_FAILURE("Near-lossless reconstruction overflow");
         }
-        reconstructed_row[x] = static_cast<pixel_type>(reconstructed_value);
-        *tokenp++ = Token(result.context,
-                          PackSigned(static_cast<int32_t>(residual)));
-        if (residual_model != nullptr) {
-          residual_model->Update(result.context,
-                                 static_cast<int32_t>(residual));
-        }
-        if (use_wp) {
-          wp_state.UpdateErrors(reconstructed_row[x], x, y, channel.w);
+        *tokenp++ = Token(
+            res.context, PackSigned(static_cast<int32_t>(quantized_residual)));
+        p[x] = static_cast<pixel_type>(reconstructed);
+        if (use_weighted) {
+          wp_state.UpdateErrors(p[x], x, y, channel.w);
         }
       }
     }
-    *tokenpp = tokenp;
-    return true;
-  }
-
-  if (is_wp_only && !skip_encoder_fast_path) {
+  } else if (is_wp_only && !skip_encoder_fast_path) {
     for (size_t c = 0; c < 3; c++) {
       FillImage(static_cast<float>(PredictorColor(Predictor::Weighted)[c]),
                 &predictor_img.Plane(c));
@@ -1123,12 +630,10 @@ Tree PredefinedTree(ModularOptions::TreeKind tree_kind, size_t total_pixels,
   return {};
 }
 
-namespace {
-
-StatusOr<Tree> LearnTreePass(
-    const Image *images, const ModularOptions *options, uint32_t start,
-    uint32_t stop, const std::vector<ModularMultiplierInfo> &multiplier_info,
-    std::vector<Image> *shadow_images) {
+StatusOr<Tree> LearnTree(
+    const Image *images, const ModularOptions *options, const uint32_t start,
+    const uint32_t stop,
+    const std::vector<ModularMultiplierInfo> &multiplier_info = {}) {
   TreeSamples tree_samples;
   JXL_RETURN_IF_ERROR(tree_samples.SetPredictor(options[start].predictor,
                                                 options[start].wp_tree_mode));
@@ -1142,9 +647,7 @@ StatusOr<Tree> LearnTreePass(
   std::vector<uint32_t> channel_pixel_count;
   for (uint32_t i = start; i < stop; i++) {
     max_c = std::max<uint32_t>(images[i].channel.size(), max_c);
-    const Image &property_image =
-        shadow_images == nullptr ? images[i] : (*shadow_images)[i - start];
-    CollectPixelSamples(property_image, options[i], i, group_pixel_count,
+    CollectPixelSamples(images[i], options[i], i, group_pixel_count,
                         channel_pixel_count, pixel_samples, diff_samples);
   }
   StaticPropRange range;
@@ -1180,13 +683,13 @@ StatusOr<Tree> LearnTreePass(
         2, "Encoding %" PRIuS "-channel, %i-bit, %" PRIuS "x%" PRIuS " image.",
         nb_channels, images[i].bitdepth, images[i].w, images[i].h);
 
+    // encode transforms
     Bundle::Init(&wp_header);
     if (PredictorHasWeighted(options[i].predictor)) {
       weighted::PredictorMode(options[i].wp_mode, &wp_header);
     }
 
-    Image *shadow_image =
-        shadow_images == nullptr ? nullptr : &(*shadow_images)[i - start];
+    // Gather tree data
     for (size_t c = 0; c < nb_channels; c++) {
       if (c >= images[i].nb_meta_channels &&
           (images[i].channel[c].w > options[i].max_chan_size ||
@@ -1194,82 +697,43 @@ StatusOr<Tree> LearnTreePass(
         break;
       }
       if (!images[i].channel[c].w || !images[i].channel[c].h) {
-        continue;
+        continue;  // skip empty channels
       }
-      JXL_RETURN_IF_ERROR(GatherTreeData(
-          images[i], shadow_image, c, i, wp_header, options[i], tree_samples,
-          &total_pixels));
+      JXL_RETURN_IF_ERROR(GatherTreeData(images[i], c, i, wp_header, options[i],
+                                         tree_samples, &total_pixels));
     }
   }
 
+  // TODO(veluca): parallelize more.
   JXL_ASSIGN_OR_RETURN(Tree tree,
                        LearnTree(std::move(tree_samples), total_pixels,
                                  options[start], multiplier_info, range));
   return tree;
 }
 
-}  // namespace
-
-StatusOr<Tree> LearnTree(
-    const Image *images, const ModularOptions *options, const uint32_t start,
-    const uint32_t stop,
-    const std::vector<ModularMultiplierInfo> &multiplier_info) {
-  JXL_ASSIGN_OR_RETURN(
-      Tree tree, LearnTreePass(images, options, start, stop, multiplier_info,
-                               /*shadow_images=*/nullptr));
-
-  bool has_near_lossless_channel = false;
-  for (uint32_t i = start; i < stop; i++) {
-    has_near_lossless_channel |= std::any_of(
-        options[i].max_residual_error.begin(),
-        options[i].max_residual_error.end(),
-        [](uint32_t error) { return error != 0; });
-  }
-  if (!has_near_lossless_channel) return tree;
-
-  // The first tree is a provisional decoder. Re-learn once against the image
-  // it actually reconstructs, so MA property splits and predictor statistics
-  // are based on quantized neighbours and WP feedback rather than source-only
-  // neighbours. This avoids systematically overestimating predictors whose
-  // source-domain residuals look better than their reconstructed-domain ones.
-  std::vector<Image> shadow_images;
-  shadow_images.reserve(stop - start);
-  for (uint32_t i = start; i < stop; i++) {
-    JXL_ASSIGN_OR_RETURN(Image shadow, Image::Clone(images[i]));
-    shadow_images.push_back(std::move(shadow));
-    ResidualEntropyModel residual_model(options[i].histogram_params);
-    JXL_RETURN_IF_ERROR(BuildNearLosslessShadowImage(
-        images[i], &shadow_images.back(), options[i], tree, i,
-        &residual_model));
-  }
-  JXL_ASSIGN_OR_RETURN(
-      Tree refined_tree,
-      LearnTreePass(images, options, start, stop, multiplier_info,
-                    &shadow_images));
-  return refined_tree;
-}
-
-Status ModularCompress(const Image &image, const ModularOptions &options,
-                       size_t group_id, const Tree &tree, GroupHeader &header,
-                       std::vector<Token> &tokens, size_t *width) {
+Status ModularCompressImpl(Image &image, const ModularOptions &options,
+                           size_t group_id, const Tree &tree,
+                           GroupHeader &header, std::vector<Token> &tokens,
+                           size_t *width) {
   size_t nb_channels = image.channel.size();
 
   if (image.w == 0 || image.h == 0 || nb_channels < 1)
     return true;  // is there any use for a zero-channel image?
   if (image.error) return JXL_FAILURE("Invalid image");
-
-  Image reconstructed_image(image.memory_manager());
-  Image *reconstructed_image_ptr = nullptr;
-  std::unique_ptr<ResidualEntropyModel> residual_entropy_model;
-  ResidualEntropyModel *residual_model_ptr = nullptr;
-  if (std::any_of(options.max_residual_error.begin(),
-                  options.max_residual_error.end(),
-                  [](uint32_t error) { return error != 0; })) {
-    JXL_ASSIGN_OR_RETURN(reconstructed_image, Image::Clone(image));
-    reconstructed_image_ptr = &reconstructed_image;
-    residual_entropy_model.reset(
-        new ResidualEntropyModel(options.histogram_params));
-    residual_model_ptr = residual_entropy_model.get();
+  if (options.near_lossless_error != 0) {
+    if (options.near_lossless_error > 255) {
+      return JXL_FAILURE("Near-lossless error bound must be in [1..255]");
+    }
+    if (!image.transform.empty()) {
+      return JXL_FAILURE(
+          "Near-lossless quantization does not support Modular transforms");
+    }
+    for (size_t i = image.nb_meta_channels; i < nb_channels; i++) {
+      if (image.channel[i].hshift != 0 || image.channel[i].vshift != 0) {
+        return JXL_FAILURE(
+            "Near-lossless quantization does not support subsampled channels");
+      }
+    }
   }
 
   JXL_DEBUG_V(
@@ -1312,13 +776,12 @@ Status ModularCompress(const Image &image, const ModularOptions &options,
       if (!image.channel[i].w || !image.channel[i].h) {
         continue;  // skip empty channels
       }
+      const uint32_t channel_error =
+          i >= image.nb_meta_channels ? options.near_lossless_error : 0;
       JXL_RETURN_IF_ERROR(
           EncodeModularChannelMAANS(image, i, header.wp_header, tree, &tokenp,
                                     group_id, options.skip_encoder_fast_path,
-                                    reconstructed_image_ptr, residual_model_ptr,
-                                    i < options.max_residual_error.size()
-                                        ? options.max_residual_error[i]
-                                        : 0));
+                                    channel_error));
     }
     // Make sure we actually wrote all tokens
     JXL_ENSURE(tokenp == tokens.data() + tokens.size());
@@ -1329,6 +792,19 @@ Status ModularCompress(const Image &image, const ModularOptions &options,
   return true;
 }
 
+Status ModularCompress(const Image &image, const ModularOptions &options,
+                       size_t group_id, const Tree &tree, GroupHeader &header,
+                       std::vector<Token> &tokens, size_t *width) {
+  if (options.near_lossless_error == 0) {
+    // The non-near-lossless path does not modify the image.
+    return ModularCompressImpl(const_cast<Image &>(image), options, group_id,
+                               tree, header, tokens, width);
+  }
+  JXL_ASSIGN_OR_RETURN(Image working_image, Image::Clone(image));
+  return ModularCompressImpl(working_image, options, group_id, tree, header,
+                             tokens, width);
+}
+
 Status ModularGenericCompress(const Image &image, const ModularOptions &opts,
                               BitWriter &writer, AuxOut *aux_out,
                               LayerType layer, size_t group_id) {
@@ -1337,9 +813,33 @@ Status ModularGenericCompress(const Image &image, const ModularOptions &opts,
   if (image.w == 0 || image.h == 0 || nb_channels < 1)
     return true;  // is there any use for a zero-channel image?
   if (image.error) return JXL_FAILURE("Invalid image");
+  if (opts.near_lossless_error != 0) {
+    if (opts.near_lossless_error > 255) {
+      return JXL_FAILURE("Near-lossless error bound must be in [1..255]");
+    }
+    if (!image.transform.empty()) {
+      return JXL_FAILURE(
+          "Near-lossless quantization does not support Modular transforms");
+    }
+    for (size_t i = image.nb_meta_channels; i < nb_channels; i++) {
+      if (image.channel[i].hshift != 0 || image.channel[i].vshift != 0) {
+        return JXL_FAILURE(
+            "Near-lossless quantization does not support subsampled channels");
+      }
+    }
+  }
 
   ModularOptions options = opts;  // Make a copy to modify it.
-  if (options.predictor == kUndefinedPredictor) {
+  if (options.near_lossless_error != 0) {
+    options.tree_kind = ModularOptions::TreeKind::kLearn;
+    options.nb_repeats = std::max(options.nb_repeats, 0.01f);
+    if (options.splitting_heuristics_properties.empty()) {
+      options.splitting_heuristics_properties = {0, 1};
+    }
+    if (options.predictor == kUndefinedPredictor) {
+      options.predictor = Predictor::Variable;
+    }
+  } else if (options.predictor == kUndefinedPredictor) {
     options.predictor = Predictor::Gradient;
   }
 

@@ -1771,6 +1771,12 @@ JxlEncoderFrameSettings* JxlEncoderFrameSettingsCreate(
 
 JxlEncoderStatus JxlEncoderSetFrameLossless(
     JxlEncoderFrameSettings* frame_settings, const JXL_BOOL lossless) {
+  if (lossless &&
+      frame_settings->values.cparams.options.near_lossless_error != 0) {
+    return JXL_API_ERROR(
+        frame_settings->enc, JXL_ENC_ERR_API_USAGE,
+        "Near-lossless Modular mode cannot be marked as lossless");
+  }
   if (lossless && frame_settings->enc->basic_info_set &&
       frame_settings->enc->metadata.m.xyb_encoded) {
     return JXL_API_ERROR(
@@ -1791,8 +1797,18 @@ JxlEncoderStatus JxlEncoderSetFrameDistance(
   if (distance > 0.f && distance < jxl::kMinButteraugliDistance) {
     distance = jxl::kMinButteraugliDistance;
   }
+  if (distance != 0.f &&
+      frame_settings->values.cparams.options.near_lossless_error != 0) {
+    return JXL_API_ERROR(
+        frame_settings->enc, JXL_ENC_ERR_API_USAGE,
+        "Near-lossless Modular mode requires frame distance 0");
+  }
   frame_settings->values.cparams.butteraugli_distance = distance;
   if (distance == 0.f) {
+    if (frame_settings->values.cparams.options.near_lossless_error != 0) {
+      frame_settings->values.lossless = false;
+      return JxlErrorOrStatus::Success();
+    }
     return JxlEncoderSetFrameLossless(frame_settings, JXL_TRUE);
   }
   return JxlErrorOrStatus::Success();
@@ -1812,6 +1828,12 @@ JxlEncoderStatus JxlEncoderSetExtraChannelDistance(
   }
   if (distance > 0.f && distance < 0.01f) {
     distance = 0.01f;
+  }
+  if (distance > 0.f &&
+      frame_settings->values.cparams.options.near_lossless_error != 0) {
+    return JXL_API_ERROR(
+        frame_settings->enc, JXL_ENC_ERR_API_USAGE,
+        "Near-lossless Modular mode requires extra-channel distance 0");
   }
 
   if (index >= frame_settings->values.cparams.ec_distance.size()) {
@@ -1949,6 +1971,12 @@ JxlEncoderStatus JxlEncoderFrameSettingsSetOption(
           static_cast<jxl::Override>(value);
       break;
     case JXL_ENC_FRAME_SETTING_MODULAR:
+      if (value == 0 &&
+          frame_settings->values.cparams.options.near_lossless_error != 0) {
+        return JXL_API_ERROR(
+            frame_settings->enc, JXL_ENC_ERR_API_USAGE,
+            "Near-lossless Modular mode cannot disable Modular encoding");
+      }
       frame_settings->values.cparams.modular_mode = (value == 1);
       break;
     case JXL_ENC_FRAME_SETTING_KEEP_INVISIBLE:
@@ -2042,6 +2070,43 @@ JxlEncoderStatus JxlEncoderFrameSettingsSetOption(
       }
       frame_settings->values.cparams.options.predictor =
           static_cast<jxl::Predictor>(value);
+      break;
+    case JXL_ENC_FRAME_SETTING_MODULAR_NEAR_LOSSLESS:
+      if (value < 0 || value > 255) {
+        return JXL_API_ERROR(frame_settings->enc, JXL_ENC_ERR_API_USAGE,
+                             "Option value has to be in [0..255]");
+      }
+      frame_settings->values.cparams.options.near_lossless_error =
+          static_cast<uint32_t>(value);
+      if (value > 0) {
+        frame_settings->values.lossless = false;
+        frame_settings->values.cparams.modular_mode = true;
+        frame_settings->values.cparams.butteraugli_distance = 0.0f;
+        frame_settings->values.cparams.color_transform =
+            jxl::ColorTransform::kNone;
+        frame_settings->values.cparams.colorspace = 0;
+        frame_settings->values.cparams.move_to_front_from_channel = 0;
+        frame_settings->values.cparams.responsive = 0;
+        frame_settings->values.cparams.gaborish = jxl::Override::kOff;
+        frame_settings->values.cparams.epf = 0;
+        frame_settings->values.cparams.noise = jxl::Override::kOff;
+        frame_settings->values.cparams.dots = jxl::Override::kOff;
+        frame_settings->values.cparams.patches = jxl::Override::kOff;
+        frame_settings->values.cparams.photon_noise_iso = 0.0f;
+        frame_settings->values.cparams.manual_noise.clear();
+        frame_settings->values.cparams.custom_splines = {};
+        frame_settings->values.cparams.channel_colors_pre_transform_percent =
+            0.0f;
+        frame_settings->values.cparams.channel_colors_percent = 0.0f;
+        frame_settings->values.cparams.palette_colors = 0;
+        frame_settings->values.cparams.lossy_palette = false;
+        frame_settings->values.cparams.resampling = 1;
+        frame_settings->values.cparams.ec_resampling = 1;
+        frame_settings->values.cparams.already_downsampled = false;
+        for (float& distance : frame_settings->values.cparams.ec_distance) {
+          distance = 0.0f;
+        }
+      }
       break;
     case JXL_ENC_FRAME_SETTING_MODULAR_NB_PREV_CHANNELS:
       // The max allowed value can in theory be higher. However, it depends on
@@ -2220,6 +2285,7 @@ JxlEncoderStatus JxlEncoderFrameSettingsSetFloatOption(
     case JXL_ENC_FRAME_SETTING_MODULAR_GROUP_SIZE:
     case JXL_ENC_FRAME_SETTING_MODULAR_PREDICTOR:
     case JXL_ENC_FRAME_SETTING_MODULAR_NB_PREV_CHANNELS:
+    case JXL_ENC_FRAME_SETTING_MODULAR_NEAR_LOSSLESS:
     case JXL_ENC_FRAME_SETTING_JPEG_RECON_CFL:
     case JXL_ENC_FRAME_INDEX_BOX:
     case JXL_ENC_FRAME_SETTING_BROTLI_EFFORT:
@@ -2385,6 +2451,11 @@ JxlEncoderStatus GetCurrentDimensions(
 JxlEncoderStatus JxlEncoderAddJPEGFrame(
     const JxlEncoderFrameSettings* frame_settings, const uint8_t* buffer,
     size_t size) {
+  if (frame_settings->values.cparams.options.near_lossless_error != 0) {
+    return JXL_API_ERROR(
+        frame_settings->enc, JXL_ENC_ERR_API_USAGE,
+        "Near-lossless Modular mode requires pixel input, not JPEG passthrough");
+  }
   JxlMemoryManager* memory_manager = &frame_settings->enc->memory_manager;
   if (frame_settings->enc->frames_closed) {
     return JXL_API_ERROR(frame_settings->enc, JXL_ENC_ERR_API_USAGE,

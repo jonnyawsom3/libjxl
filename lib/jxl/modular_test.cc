@@ -289,6 +289,120 @@ TEST(ModularTest, RoundtripLossy16) {
       1.8);
 }
 
+TEST(ModularTest, NearLosslessLeftPredictorExample) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  JXL_TEST_ASSIGN_OR_DIE(
+      Image image,
+      Image::Create(memory_manager, /*xsize=*/5, /*ysize=*/1, /*bitdepth=*/8,
+                    /*nb_chans=*/1));
+  const pixel_type source[] = {1, 2, 4, 5, 6};
+  for (size_t x = 0; x < 5; x++) {
+    image.channel[0].plane.Row(0)[x] = source[x];
+  }
+
+  ModularOptions options;
+  options.near_lossless_error = 1;
+  options.nb_repeats = 1.0f;
+  options.predictor = Predictor::Left;
+
+  BitWriter writer{memory_manager};
+  ASSERT_TRUE(ModularGenericCompress(image, options, writer));
+  writer.ZeroPadToByte();
+
+  JXL_TEST_ASSIGN_OR_DIE(
+      Image decoded,
+      Image::Create(memory_manager, /*xsize=*/5, /*ysize=*/1, /*bitdepth=*/8,
+                    /*nb_chans=*/1));
+  JXL_TEST_ASSIGN_OR_DIE(
+      decoded.channel[0], Channel::Create(memory_manager, /*w=*/5, /*h=*/1));
+  Status status = true;
+  {
+    BitReader reader(writer.GetSpan());
+    BitReaderScopedCloser closer(reader, status);
+    ASSERT_TRUE(ModularGenericDecompress(&reader, decoded, /*header=*/nullptr,
+                                         /*group_id=*/0, &options));
+  }
+  ASSERT_TRUE(status);
+
+  const pixel_type expected[] = {1, 2, 3, 4, 5};
+  for (size_t x = 0; x < 5; x++) {
+    EXPECT_EQ(decoded.channel[0].plane.Row(0)[x], expected[x]) << "x=" << x;
+  }
+}
+
+TEST(ModularTest, NearLosslessResidualQuantizationAllPredictors) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  constexpr size_t kWidth = 48;
+  constexpr size_t kHeight = 37;
+  constexpr int kMaxError = 2;
+  JXL_TEST_ASSIGN_OR_DIE(
+      Image image,
+      Image::Create(memory_manager, kWidth, kHeight, /*bitdepth=*/8, 3));
+  for (size_t c = 0; c < image.channel.size(); c++) {
+    for (size_t y = 0; y < kHeight; y++) {
+      for (size_t x = 0; x < kWidth; x++) {
+        image.channel[c].plane.Row(y)[x] =
+            static_cast<pixel_type>((17 * x + 29 * y + 53 * c +
+                                     ((x * y + 13 * c) % 47)) &
+                                    255);
+      }
+    }
+  }
+  JXL_TEST_ASSIGN_OR_DIE(Image original, Image::Clone(image));
+
+  for (uint32_t predictor = 0; predictor < kNumModularEncoderPredictors;
+       predictor++) {
+    ModularOptions options;
+    options.near_lossless_error = kMaxError;
+    options.nb_repeats = 1.0f;
+    options.predictor = static_cast<Predictor>(predictor);
+
+    BitWriter writer{memory_manager};
+    ASSERT_TRUE(ModularGenericCompress(image, options, writer));
+    writer.ZeroPadToByte();
+
+    JXL_TEST_ASSIGN_OR_DIE(
+        Image decoded,
+        Image::Create(memory_manager, kWidth, kHeight, /*bitdepth=*/8, 3));
+    for (size_t c = 0; c < image.channel.size(); c++) {
+      JXL_TEST_ASSIGN_OR_DIE(
+          decoded.channel[c],
+          Channel::Create(memory_manager, kWidth, kHeight));
+    }
+    Status status = true;
+    {
+      BitReader reader(writer.GetSpan());
+      BitReaderScopedCloser closer(reader, status);
+      ASSERT_TRUE(ModularGenericDecompress(&reader, decoded, /*header=*/nullptr,
+                                           /*group_id=*/0, &options));
+    }
+    ASSERT_TRUE(status);
+
+    for (size_t c = 0; c < image.channel.size(); c++) {
+      for (size_t y = 0; y < kHeight; y++) {
+        for (size_t x = 0; x < kWidth; x++) {
+          const int64_t difference =
+              static_cast<int64_t>(decoded.channel[c].plane.Row(y)[x]) -
+              original.channel[c].plane.Row(y)[x];
+          EXPECT_LE(std::abs(difference), kMaxError)
+              << "predictor=" << predictor << ", channel=" << c
+              << ", x=" << x << ", y=" << y;
+        }
+      }
+    }
+  }
+
+  // Encoding uses a working copy so callers can reuse their source image.
+  for (size_t c = 0; c < image.channel.size(); c++) {
+    for (size_t y = 0; y < kHeight; y++) {
+      for (size_t x = 0; x < kWidth; x++) {
+        EXPECT_EQ(image.channel[c].plane.Row(y)[x],
+                  original.channel[c].plane.Row(y)[x]);
+      }
+    }
+  }
+}
+
 TEST(ModularTest, RoundtripExtraProperties) {
   JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
   constexpr size_t kSize = 250;

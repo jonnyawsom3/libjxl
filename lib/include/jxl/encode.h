@@ -438,6 +438,13 @@ typedef enum {
    */
   JXL_ENC_FRAME_SETTING_JPEG_RECON_LFS = 42,
 
+  /** Enable bounded-error near-lossless quantization in Modular mode.
+   * 0 disables the feature. Values 1..255 set the maximum absolute error in
+   * each Modular sample (in the integer sample domain). The output is still
+   * lossy; this option selects Modular mode and requires frame distance 0.
+   */
+  JXL_ENC_FRAME_SETTING_MODULAR_NEAR_LOSSLESS = 43,
+
   /** Enum value not to be used as an option. This value is added to force the
    * C compiler to have the enum to take a known size.
    */

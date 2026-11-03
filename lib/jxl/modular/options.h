@@ -56,6 +56,22 @@ struct ModularMultiplierInfo {
   uint32_t multiplier;
 };
 
+// Quantizes residual magnitudes into one-sided bins of width max_error + 1.
+// Each nonzero bin is represented by its smallest magnitude, so the decoded
+// sample moves toward its predictor by at most max_error. This reduces the
+// residual alphabet across the full range, rather than only near zero.
+inline int64_t QuantizeResidualWithErrorBound(int64_t residual,
+                                              uint32_t max_error) {
+  if (max_error == 0 || residual == 0) return residual;
+  const uint64_t magnitude =
+      residual < 0 ? static_cast<uint64_t>(-(residual + 1)) + 1
+                   : static_cast<uint64_t>(residual);
+  const uint64_t bin_width = static_cast<uint64_t>(max_error) + 1;
+  const uint64_t quantized = ((magnitude - 1) / bin_width) * bin_width + 1;
+  const int64_t signed_quantized = static_cast<int64_t>(quantized);
+  return residual < 0 ? -signed_quantized : signed_quantized;
+}
+
 struct ModularOptions {
   /// Used in both encode and decode:
 
@@ -94,13 +110,13 @@ struct ModularOptions {
   enum class TreeMode { kGradientOnly, kWPOnly, kNoWP, kDefault };
   TreeMode wp_tree_mode = TreeMode::kDefault;
 
-  // Encoder-only maximum error for modular prediction residuals, indexed by
-  // channel. Zero keeps that channel lossless. The decoder does not need this
-  // value: it decodes the quantized residuals as ordinary modular symbols.
-  std::vector<uint32_t> max_residual_error;
-
   // Skip fast paths in the encoder.
   bool skip_encoder_fast_path = false;
+
+  // Maximum absolute per-sample error for predictor-residual quantization.
+  // Zero disables near-lossless quantization. A positive value E moves each
+  // predictor residual toward zero by at most E before entropy coding.
+  uint32_t near_lossless_error = 0;
 
   // Kind of tree to use.
   // TODO(veluca): add tree kinds for JPEG recompression with CfL enabled,

@@ -70,7 +70,7 @@ struct CompressParams {
   Override qprogressive_mode = Override::kDefault;
 
   // Put center groups first in the bitstream.
-  bool centerfirst = false;
+  bool centerfirst = true;
 
   // Pixel coordinates of the center. First group will contain that center.
   size_t center_x = static_cast<size_t>(-1);

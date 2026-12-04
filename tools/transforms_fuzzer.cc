@@ -50,7 +50,8 @@ void FillChannel(Channel& ch, Rng& rng) {
   for (size_t y = 0; y < h; ++y) {
     pixel_type* row = p->Row(y);
     for (size_t x = 0; x < w; ++x) {
-      row[x] = rng.UniformU(0, 0x80000000);
+      row[x] = static_cast<pixel_type>(
+          static_cast<uint32_t>(rng.UniformU(0, uint64_t{1} << 32)));
     }
   }
 }
@@ -82,8 +83,10 @@ void Run(BitReader& reader, JxlMemoryManager* memory_manager) {
   size_t w = jxl::DivCeil(w_orig, upsampling);
   size_t h = jxl::DivCeil(h_orig, upsampling);
 
+  uint64_t volume =
+      static_cast<uint64_t>(w_orig) * h_orig * (nb_chans + nb_extra);
   if ((nb_chans == 2) || ((nb_chans + nb_extra) == 0) || (w * h == 0) ||
-      ((w_orig * h_orig * (nb_chans + nb_extra)) > (1 << 23))) {
+      (volume > (1 << 23))) {
     return;
   }
 

@@ -27,7 +27,7 @@
 #include "lib/jxl/base/common.h"
 #include "lib/jxl/base/compiler_specific.h"
 #include "lib/jxl/base/data_parallel.h"
-#include "lib/jxl/base/printf_macros.h"
+#include "lib/jxl/base/printf_macros.h"  // PRIu under JXL_DEBUG
 #include "lib/jxl/base/rect.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/chroma_from_luma.h"
@@ -234,15 +234,33 @@ Status float_to_int(const float* const row_in, pixel_type* const row_out,
   return true;
 }
 
+constexpr size_t kNumCutoffs = 33;
+constexpr int32_t kCutoffLim = 500;
+constexpr int32_t kCutoffLookupSize = kCutoffLim * 2 + 1;
+std::array<uint8_t, kCutoffLookupSize> MakeCutoffLookup() {
+  std::array<uint8_t, kCutoffLookupSize> result{};
+  std::array<int32_t, kNumCutoffs> cutoffs = {
+      -kCutoffLim, -392, -255, -191, -127, -95, -63, -47, -31, -23, -15,
+      -11,         -7,   -4,   -3,   -1,   0,   1,   3,   5,   7,   11,
+      15,          23,   31,   47,   63,   95,  127, 191, 255, 392, kCutoffLim};
+  size_t pos = 0;
+  for (size_t i = 0; i < result.size(); i++) {
+    int32_t c = static_cast<int32_t>(i) - kCutoffLim;
+    if (c == cutoffs[pos]) {
+      pos++;
+    }
+    result[i] = kNumCutoffs - pos;
+  }
+  return result;
+}
+
 float EstimateWPCost(const Image& img, size_t i) {
   size_t extra_bits = 0;
   float histo_cost = 0;
   HybridUintConfig config;
-  int32_t cutoffs[] = {-500, -392, -255, -191, -127, -95, -63, -47, -31,
-                       -23,  -15,  -11,  -7,   -4,   -3,  -1,  0,   1,
-                       3,    5,    7,    11,   15,   23,  31,  47,  63,
-                       95,   127,  191,  255,  392,  500};
-  constexpr size_t nc = sizeof(cutoffs) / sizeof(*cutoffs) + 1;
+  static std::array<uint8_t, kCutoffLookupSize> kCutoffLookup =
+      MakeCutoffLookup();
+  constexpr size_t nc = kNumCutoffs + 1;
   Histogram histo[nc] = {};
   weighted::Header wp_header;
   PredictorMode(i, &wp_header);
@@ -250,7 +268,6 @@ float EstimateWPCost(const Image& img, size_t i) {
     const ptrdiff_t onerow = ch.plane.PixelsPerRow();
     weighted::State wp_state(wp_header, ch.w, ch.h);
     Properties properties(1);
-    bool unhealthy = false;
     for (size_t y = 0; y < ch.h; y++) {
       const pixel_type* JXL_RESTRICT r = ch.Row(y);
       for (size_t x = 0; x < ch.w; x++) {
@@ -261,27 +278,28 @@ float EstimateWPCost(const Image& img, size_t i) {
         pixel_type_w topright =
             (x + 1 < ch.w && y ? *(r + x + 1 - onerow) : top);
         pixel_type_w toptop = (y > 1 ? *(r + x - onerow - onerow) : top);
-        pixel_type guess = wp_state.Predict</*compute_properties=*/true>(
+        pixel_type_w guess = wp_state.Predict</*compute_properties=*/true>(
             x, y, ch.w, top, left, topright, topleft, toptop, &properties,
             offset);
         size_t ctx = 0;
-        for (int c : cutoffs) {
-          ctx += (c >= properties[0]) ? 1 : 0;
+        PropertyVal p0 = properties[0];
+        if (p0 < -kCutoffLim) {
+          ctx = kNumCutoffs;
+        } else if (p0 > kCutoffLim) {
+          ctx = 0;
+        } else {
+          ctx = kCutoffLookup[p0 + kCutoffLim];
         }
-        pixel_type res;
-        unhealthy |= SubOverflow(r[x], guess, res);
+        pixel_type_w res = static_cast<pixel_type_w>(r[x]) - guess;
         uint32_t token;
         uint32_t nbits;
         uint32_t bits;
-        config.Encode(PackSigned(res), &token, &nbits, &bits);
+        config.Encode(PackSigned(static_cast<pixel_type>(res)), &token, &nbits,
+                      &bits);
         histo[ctx].Add(token);
         extra_bits += nbits;
         wp_state.UpdateErrors(r[x], x, y, ch.w);
       }
-    }
-    if (unhealthy) {
-      // Force this predictor option to be rejected by the cost selector.
-      return std::numeric_limits<float>::max();
     }
     for (auto& h : histo) {
       histo_cost += h.ShannonEntropy();
@@ -422,9 +440,11 @@ Status try_palettes(Image& gi, int& max_bitdepth, int& maxval,
       // actually occur, it is probably worth it to do a compaction
       // (but only if the channel palette is less than 6% the size of the
       // image itself)
-      maybe_palette_1.nb_colors =
-          std::min(static_cast<int>(nb_pixels / 16),
-                   static_cast<int>(channel_colors_percent / 100. * colors));
+      const double max_colors =
+          std::min(static_cast<double>(nb_pixels) / 16.,
+                   channel_colors_percent / 100. * colors);
+      maybe_palette_1.nb_colors = static_cast<uint32_t>(std::min(
+          max_colors, static_cast<double>(std::numeric_limits<int>::max())));
       JXL_ASSIGN_OR_RETURN(
           bool did_ch_palette,
           maybe_do_transform(gi, maybe_palette_1, cparams_, weighted::Header(),
@@ -432,10 +452,10 @@ Status try_palettes(Image& gi, int& max_bitdepth, int& maxval,
       if (did_ch_palette) {
         // effective bit depth is lower, adjust quantization accordingly
         compute_minmax(gi.channel[gi.nb_meta_channels + i], &min, &max);
-        if (max < maxval) maxval = max;
+        maxval = std::min(max, maxval);
         int ch_bitdepth =
             (max > 0 ? CeilLog2Nonzero(static_cast<uint32_t>(max)) : 0);
-        if (ch_bitdepth > max_bitdepth) max_bitdepth = ch_bitdepth;
+        max_bitdepth = std::max(ch_bitdepth, max_bitdepth);
       } else {
         max_bitdepth = orig_bitdepth;
       }
@@ -701,12 +721,6 @@ Status ModularFrameEncoder::ComputeEncodingData(
 
   bool groupwise = enc_state->streaming_mode;
 
-  if (do_color && frame_header.loop_filter.gab && !groupwise) {
-    float w = 0.9908511000000001f;
-    float weights[3] = {w, w, w};
-    JXL_RETURN_IF_ERROR(GaborishInverse(color, Rect(*color), weights, pool));
-  }
-
   if (do_color && metadata.bit_depth.bits_per_sample <= 16 &&
       cparams_.speed_tier < SpeedTier::kCheetah &&
       cparams_.decoding_speed_tier < 2 && !groupwise) {
@@ -715,6 +729,12 @@ Status ModularFrameEncoder::ComputeEncodingData(
         cparams_.color_transform == ColorTransform::kXYB));
     JXL_RETURN_IF_ERROR(PatchDictionaryEncoder::SubtractFrom(
         enc_state->shared.image_features.patches, color));
+  }
+
+  if (do_color && frame_header.loop_filter.gab && !groupwise) {
+    float w = 0.9908511000000001f;
+    float weights[3] = {w, w, w};
+    JXL_RETURN_IF_ERROR(GaborishInverse(color, Rect(*color), weights, pool));
   }
 
   if (cparams_.custom_splines.HasAny()) {
@@ -846,9 +866,7 @@ Status ModularFrameEncoder::ComputeEncodingData(
     int exp_bits = eci.bit_depth.exponent_bits_per_sample;
     bool ec_fp = eci.bit_depth.floating_point_sample;
     double factor = (ec_fp ? 1 : ((1u << eci.bit_depth.bits_per_sample) - 1));
-    if (bits + (ec_fp ? 0 : 1) > max_bitdepth) {
-      max_bitdepth = bits + (ec_fp ? 0 : 1);
-    }
+    max_bitdepth = std::max(bits + (ec_fp ? 0 : 1), max_bitdepth);
     const auto process_row = [&](const int task, const int thread) -> Status {
       const size_t y = task;
       const float* const JXL_RESTRICT row_in =
@@ -951,25 +969,34 @@ Status ModularFrameEncoder::ComputeEncodingData(
     // If image is smaller than group_dim, then default squeeze parameters
     // are not going too far. Else, channel size don't turn zero. Thus we only
     // check if tile does not go to zero-dim.
-    size_t shift_cap = 7 + frame_header.group_size_shift;
-    size_t hshift = 0;
-    size_t vshift = 0;
+    int shift_cap = 7 + frame_header.group_size_shift;
+    size_t num_c = gi.channel.size();
+    std::vector<int> hshift(num_c);
+    std::vector<int> vshift(num_c);
+    for (size_t ch = 0; ch < num_c; ++ch) {
+      hshift[ch] = gi.channel[ch].hshift;
+      vshift[ch] = gi.channel[ch].vshift;
+    }
     for (size_t i = 0; i < params.size(); ++i) {
-      if (params[i].horizontal) {
-        hshift++;
-      } else {
-        vshift++;
-      }
-      size_t dc_boost = (std::min(hshift, vshift) >= 3) ? 3 : 0;
-      // In case we squeeze too much, truncate squeeze script.
-      if (std::max(hshift, vshift) > shift_cap + dc_boost) {
-        params.resize(i - 1);
-        t.squeezes = params;
-        break;
+      const SqueezeParams& p = params[i];
+      for (uint32_t ch = p.begin_c; ch < p.begin_c + p.num_c; ++ch) {
+        if (p.horizontal) {
+          if (hshift[ch] >= 0) hshift[ch]++;
+        } else {
+          if (vshift[ch] >= 0) vshift[ch]++;
+        }
+        int dc_boost = (std::min(hshift[ch], vshift[ch]) >= 3) ? 3 : 0;
+        if (std::max(hshift[ch], vshift[ch]) > shift_cap + dc_boost) {
+          params.resize(i);
+          t.squeezes = params;
+          break;
+        }
       }
     }
-    do_transform(gi, t, weighted::Header(), pool);
-    max_bitdepth += 2;
+    if (!params.empty()) {
+      do_transform(gi, t, weighted::Header(), pool);
+      max_bitdepth += 2;
+    }
   }
 
   if (max_bitdepth + 1 > level_max_bitdepth) {
@@ -1012,7 +1039,7 @@ Status ModularFrameEncoder::ComputeEncodingData(
     for (uint32_t i = gi.nb_meta_channels; i < gi.channel.size(); i++) {
       Channel& ch = gi.channel[i];
       int shift = ch.hshift + ch.vshift;  // number of pixel halvings
-      if (shift > 16) shift = 16;
+      shift = std::min(shift, 16);
       if (shift > 0) shift--;
       int component = (do_color ? 0 : 3) + ch.component;
       int q;
@@ -1029,7 +1056,7 @@ Status ModularFrameEncoder::ComputeEncodingData(
               squeeze_luma_factor * squeeze_luma_qtable[shift];
         }
       }
-      if (q < 1) q = 1;
+      q = std::max(q, 1);
       QuantizeChannel(gi.channel[i], q);
       quants_[i] = q;
     }
@@ -1078,12 +1105,11 @@ Status ModularFrameEncoder::ComputeEncodingData(
   }
   gi_channel_.resize(stream_images_.size());
 
+  ModularOptions options_template = stream_options_[0];
   const auto process_row = [&](const uint32_t i,
                                size_t /* thread */) -> Status {
     size_t stream = stream_params_[i].id.ID(frame_dim_);
-    if (stream != 0) {
-      stream_options_[stream] = stream_options_[0];
-    }
+    stream_options_[stream] = options_template;
     JXL_RETURN_IF_ERROR(PrepareStreamParams(
         stream_params_[i].rect, cparams_, stream_params_[i].minShift,
         stream_params_[i].maxShift, stream_params_[i].id, do_color, groupwise));
@@ -1384,7 +1410,7 @@ Status ModularFrameEncoder::PrepareStreamParams(const Rect& rect,
     // pixel values.
     return true;
   }
-  Image& full_image = stream_images_[0];
+  const Image& full_image = stream_images_[0];
   JxlMemoryManager* memory_manager = full_image.memory_manager();
   const size_t xsize = rect.xsize();
   const size_t ysize = rect.ysize();
@@ -1396,12 +1422,12 @@ Status ModularFrameEncoder::PrepareStreamParams(const Rect& rect,
     size_t c = full_image.nb_meta_channels;
     if (!groupwise) {
       for (; c < full_image.channel.size(); c++) {
-        Channel& fc = full_image.channel[c];
+        const Channel& fc = full_image.channel[c];
         if (fc.w > frame_dim_.group_dim || fc.h > frame_dim_.group_dim) break;
       }
     }
     for (; c < full_image.channel.size(); c++) {
-      Channel& fc = full_image.channel[c];
+      const Channel& fc = full_image.channel[c];
       int shift = std::min(fc.hshift, fc.vshift);
       if (shift > maxShift) continue;
       if (shift < minShift) continue;
@@ -1428,7 +1454,8 @@ Status ModularFrameEncoder::PrepareStreamParams(const Rect& rect,
     // mode.
     if (cparams_.ModularPartIsLossless() && !cparams.responsive &&
         !cparams.lossy_palette && cparams.speed_tier < SpeedTier::kCheetah) {
-      int max_bitdepth = 0, maxval = 0;  // don't care about that here
+      int max_bitdepth = 0;
+      int maxval = 0;  // don't care about that here
       float channel_color_percent = 0;
         channel_color_percent = cparams.channel_colors_percent;
       JXL_RETURN_IF_ERROR(try_palettes(gi, max_bitdepth, maxval, cparams,
@@ -1530,7 +1557,10 @@ Status ModularFrameEncoder::PrepareStreamParams(const Rect& rect,
   } else if (cparams.speed_tier <= SpeedTier::kKitten) {
     nb_wp_modes = 2;
   }
-  if (nb_wp_modes > 1 &&
+  // With a fixed tree (jxl_from_tree), the image is not what gets coded (it
+  // can hold placeholder channels), so a search on it only picks a mode at
+  // random: keep the default.
+  if (nb_wp_modes > 1 && cparams_.custom_fixed_tree.empty() &&
       PredictorHasWeighted(stream_options_[stream_id].predictor)) {
     float best_cost = std::numeric_limits<float>::max();
     stream_options_[stream_id].wp_mode = 0;

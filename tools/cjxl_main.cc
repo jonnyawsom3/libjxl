@@ -12,6 +12,7 @@
 // that this minimizes the size of libjxl.
 
 #include <jxl/codestream_header.h>
+#include <jxl/color_encoding.h>
 #include <jxl/encode.h>
 #include <jxl/thread_parallel_runner.h>
 #include <jxl/thread_parallel_runner_cxx.h>
@@ -27,11 +28,14 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "lib/extras/dec/color_hints.h"
 #include "lib/extras/dec/decode.h"
 #include "lib/extras/dec/pnm.h"
+#include "lib/extras/enc/apng.h"
+#include "lib/extras/enc/encode.h"
 #include "lib/extras/enc/jxl.h"
 #include "lib/extras/packed_image.h"
 #include "lib/extras/time.h"
@@ -1024,6 +1028,51 @@ struct JxlOutputProcessor {
   std::unique_ptr<FileWrapper> outfile;
 };
 
+// The encoder's debug-image API only invokes a callback; it does not write
+// files itself. Route cjxl debug images through the existing APNG/PNG encoder,
+// the same encoder used by the benchmark debug-image callback.
+jxl::Status SaveDebugImage(const char* label, size_t xsize, size_t ysize,
+                           const JxlColorEncoding* color,
+                           const uint16_t* pixels) {
+  auto encoder = jxl::extras::GetAPNGEncoder();
+  if (!encoder) return JXL_FAILURE("PNG/APNG support is unavailable");
+
+  jxl::extras::PackedPixelFile debug_ppf;
+  JxlPixelFormat format{3, JXL_TYPE_UINT16, JXL_BIG_ENDIAN, 0};
+  JXL_ASSIGN_OR_RETURN(
+      jxl::extras::PackedFrame frame,
+      jxl::extras::PackedFrame::Create(xsize, ysize, format));
+  std::memcpy(frame.color.pixels(), pixels, 6 * xsize * ysize);
+  debug_ppf.frames.emplace_back(std::move(frame));
+  debug_ppf.info.xsize = xsize;
+  debug_ppf.info.ysize = ysize;
+  debug_ppf.info.num_color_channels = 3;
+  debug_ppf.info.bits_per_sample = 16;
+  debug_ppf.color_encoding = *color;
+
+  jxl::extras::EncodedImage encoded;
+  JXL_RETURN_IF_ERROR(encoder->Encode(debug_ppf, &encoded, nullptr));
+  if (encoded.bitstreams.empty()) {
+    return JXL_FAILURE("PNG encoder returned no image data");
+  }
+  const std::string filename = std::string(label) + ".png";
+  if (!WriteFile(filename, encoded.bitstreams[0])) {
+    return JXL_FAILURE("Could not write debug image");
+  }
+  return true;
+}
+
+void CjxlDebugImageCallback(void* /*opaque*/, const char* label,
+                            size_t xsize, size_t ysize,
+                            const JxlColorEncoding* color,
+                            const uint16_t* pixels) {
+  const jxl::Status status =
+      SaveDebugImage(label, xsize, ysize, color, pixels);
+  if (!status) {
+    fprintf(stderr, "Failed to save debug image %s.png\n", label);
+  }
+}
+
 }  // namespace tools
 }  // namespace jpegxl
 
@@ -1196,6 +1245,16 @@ int main(int argc, char** argv) {
       /*memory_manager=*/nullptr, num_worker_threads);
   params.runner = JxlThreadParallelRunner;
   params.runner_opaque = runner.get();
+
+  // cjxl does not install a debug-image callback by default. Without one,
+  // DumpImage() is intentionally a no-op. Use the existing PNG encoder so
+  // the modular debug images are written alongside the normal output.
+  if (jxl::extras::GetAPNGEncoder()) {
+    params.debug_image = &jpegxl::tools::CjxlDebugImageCallback;
+  } else {
+    fprintf(stderr,
+            "PNG/APNG support is unavailable; debug images will not be written.\n");
+  }
 
   params.options.emplace_back(JXL_ENC_FRAME_SETTING_OUTPUT_MODE,
                               args.output_mode, 0);

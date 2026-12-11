@@ -73,6 +73,10 @@ struct PassesEncoderState {
 
   ImageF initial_quant_masking1x1;
 
+  // Encoder-side decision to discard all HF coefficients of a VarDCT block.
+  // Only the top-left cell of each transform block is consulted.
+  ImageB lf_only;
+
   JxlMemoryManager* memory_manager() const { return shared.memory_manager; }
 };
 

@@ -454,6 +454,8 @@ Status ComputeCoefficients(size_t group_idx, PassesEncoderState* enc_state,
       };
       AcStrategyRow ac_strategy_row =
           enc_state->shared.ac_strategy.ConstRow(block_group_rect, by);
+      const uint8_t* JXL_RESTRICT row_lf_only =
+          block_group_rect.ConstRow(enc_state->lf_only, by);
       for (size_t tx = 0; tx < DivCeil(xsize_blocks, kColorTileDimInBlocks);
            tx++) {
         const auto x_factor =
@@ -511,6 +513,21 @@ Status ComputeCoefficients(size_t group_idx, PassesEncoderState* enc_state,
                                     dc_rows[c] + bx, dc_stride, scratch_space);
           }
           row_quant_ac[bx] = quant_ac;
+
+          // When the LF-only RDO selected this varblock, discard every HF
+          // coefficient while retaining its LLF rectangle. This makes the
+          // block eligible for the decoder's zero-AC LF upsampling path.
+          if (row_lf_only[bx]) {
+            for (size_t c = 0; c < 3; c++) {
+              int32_t* JXL_RESTRICT q = quantized + c * size;
+              for (size_t k = 0; k < size; k++) {
+                const size_t coeff_y = k / (xblocks * kBlockDim);
+                const size_t coeff_x = k % (xblocks * kBlockDim);
+                if (coeff_y >= yblocks || coeff_x >= xblocks) q[k] = 0;
+              }
+            }
+          }
+
           for (size_t c = 0; c < 3; c++) {
             enc_state->progressive_splitter.SplitACCoefficients(
                 quantized + c * size, acs, bx, by, coeffs[c]);

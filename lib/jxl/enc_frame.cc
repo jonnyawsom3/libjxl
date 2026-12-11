@@ -1563,6 +1563,11 @@ Status ComputeEncodingData(
       shared.ac_strategy,
       AcStrategyImage::Create(memory_manager, frame_dim.xsize_blocks,
                               frame_dim.ysize_blocks));
+  JXL_ASSIGN_OR_RETURN(
+      enc_state.lf_only,
+      ImageB::Create(memory_manager, frame_dim.xsize_blocks,
+                     frame_dim.ysize_blocks));
+  FillImage(static_cast<uint8_t>(0), &enc_state.lf_only);
   JXL_ASSIGN_OR_RETURN(shared.raw_quant_field,
                        ImageI::Create(memory_manager, frame_dim.xsize_blocks,
                                       frame_dim.ysize_blocks));

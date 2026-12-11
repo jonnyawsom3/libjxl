@@ -1176,8 +1176,8 @@ Status LossyFrameHeuristics(const FrameHeader& frame_header,
     }
 
     // Choose block sizes.
-    JXL_RETURN_IF_ERROR(
-        acs_heuristics.ProcessRect(r, cmap, &ac_strategy, thread));
+    JXL_RETURN_IF_ERROR(acs_heuristics.ProcessRect(
+        r, cmap, &ac_strategy, &enc_state->lf_only, thread));
 
     // Always set the initial quant field, so we can compute the CfL map with
     // more accuracy. The initial quant field might change in slower modes, but

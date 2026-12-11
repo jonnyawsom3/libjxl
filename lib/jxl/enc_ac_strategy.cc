@@ -361,15 +361,104 @@ bool MultiBlockTransformCrossesVerticalBoundary(
   return false;
 }
 
+bool IsLFOnlyDCT(AcStrategyType type) {
+  switch (type) {
+    case AcStrategyType::DCT:
+    case AcStrategyType::DCT16X16:
+    case AcStrategyType::DCT32X32:
+    case AcStrategyType::DCT16X8:
+    case AcStrategyType::DCT8X16:
+    case AcStrategyType::DCT32X8:
+    case AcStrategyType::DCT8X32:
+    case AcStrategyType::DCT32X16:
+    case AcStrategyType::DCT16X32:
+    case AcStrategyType::DCT64X64:
+    case AcStrategyType::DCT64X32:
+    case AcStrategyType::DCT32X64:
+      return true;
+    default:
+      return false;
+  }
+}
+
+float EntropyMultiplierForStrategy(AcStrategyType type,
+                                   float butteraugli_target) {
+  switch (type) {
+    case AcStrategyType::DCT:
+      return 1.0f;
+    case AcStrategyType::DCT4X4:
+      return 1.08f / 0.8f;
+    case AcStrategyType::DCT2X2: {
+      float mul = 0.95f / 0.8f;
+      if (butteraugli_target < 5.0f) {
+        const float weight = (5.0f - butteraugli_target) / 5.0f;
+        mul -= 0.4f * weight * weight;
+      }
+      return mul;
+    }
+    case AcStrategyType::IDENTITY: {
+      float mul = 1.0427542510634957f / 0.8f;
+      if (butteraugli_target < 5.0f) {
+        const float weight = (5.0f - butteraugli_target) / 5.0f;
+        mul -= 0.4f * weight * weight;
+      }
+      return mul;
+    }
+    case AcStrategyType::DCT4X8:
+    case AcStrategyType::DCT8X4:
+    case AcStrategyType::AFV0:
+    case AcStrategyType::AFV1:
+    case AcStrategyType::AFV2:
+    case AcStrategyType::AFV3: {
+      float mul = (type == AcStrategyType::DCT4X8 ||
+                   type == AcStrategyType::DCT8X4)
+                      ? 0.85931637428340035f / 0.8f
+                      : 0.81779489591359944f / 0.8f;
+      if (butteraugli_target > 4.0f) {
+        float avoid_mul = 1.0f;
+        if (butteraugli_target < 12.0f) {
+          avoid_mul *= 8.0f / (butteraugli_target - 4.0f);
+        }
+        mul += 0.5f * avoid_mul;
+      }
+      return mul;
+    }
+    case AcStrategyType::DCT16X8:
+    case AcStrategyType::DCT8X16:
+      return 1.21f;
+    case AcStrategyType::DCT16X16:
+      return 1.34f;
+    case AcStrategyType::DCT16X32:
+    case AcStrategyType::DCT32X16:
+      return 1.49f;
+    case AcStrategyType::DCT32X32:
+      return 1.48f;
+    case AcStrategyType::DCT64X32:
+    case AcStrategyType::DCT32X64:
+    case AcStrategyType::DCT64X64:
+      return 2.25f;
+    default:
+      return 1.0f;
+  }
+}
+
 Status EstimateEntropy(const AcStrategy& acs, float entropy_mul, size_t x,
                        size_t y, const ACSConfig& config,
                        const float* JXL_RESTRICT cmap_factors, float* block,
                        float* full_scratch_space, uint32_t* quantized,
-                       float& entropy) {
+                       float& entropy, bool* lf_only_out = nullptr) {
   entropy = 0.0f;
+  bool use_lf_only = false;
   float* mem = full_scratch_space;
   float* scratch_space = full_scratch_space + AcStrategy::kMaxCoeffArea;
+  float* mem_lf_only = full_scratch_space + 2 * AcStrategy::kMaxCoeffArea;
   const size_t size = (1 << acs.log2_covered_blocks()) * kDCTBlockSize;
+  const size_t num_blocks = acs.covered_blocks_x() * acs.covered_blocks_y();
+  size_t cx = acs.covered_blocks_x();
+  size_t cy = acs.covered_blocks_y();
+  CoefficientLayout(&cy, &cx);
+  const size_t coeff_width = cx * kBlockDim;
+  const bool can_be_lf_only = IsLFOnlyDCT(acs.Strategy());
 
   // Apply transform.
   for (size_t c = 0; c < 3; c++) {
@@ -379,16 +468,14 @@ Status EstimateEntropy(const AcStrategy& acs, float entropy_mul, size_t x,
   }
   HWY_FULL(float) df;
 
-  const size_t num_blocks = acs.covered_blocks_x() * acs.covered_blocks_y();
+  // The LF-only candidate keeps the LLF rectangle and discards every HF
+  // coefficient. Its rate estimate therefore contains only LLF values; empty
+  // HF blocks have no per-block signalling cost in the codestream.
   // avoid large blocks when there is a lot going on in red-green.
   float quant_norm16 = 0;
   if (num_blocks == 1) {
-    // When it is only one 8x8, we don't need aggregation of values.
     quant_norm16 = config.Quant(x / 8, y / 8);
   } else if (num_blocks == 2) {
-    // Taking max instead of 8th norm seems to work
-    // better for smallest blocks up to 16x8. Jyrki couldn't get
-    // improvements in trying the same for 16x16 blocks.
     if (acs.covered_blocks_y() == 2) {
       quant_norm16 =
           std::max(config.Quant(x / 8, y / 8), config.Quant(x / 8, y / 8 + 1));
@@ -413,19 +500,26 @@ Status EstimateEntropy(const AcStrategy& acs, float entropy_mul, size_t x,
     quant_norm16 = FastPowf(quant_norm16, 1.0f / 16.0f);
   }
   const auto quant = Set(df, quant_norm16);
-
-  // Compute entropy.
   const HWY_CAPPED(float, 8) df8;
-
   auto loss = Zero(df8);
+  auto loss_lf_only = Zero(df8);
+  float entropy_lf_only = 0.0f;
+
   for (size_t c = 0; c < 3; c++) {
     const float* inv_matrix = config.dequant->InvMatrix(acs.Strategy(), c);
     const float* matrix = config.dequant->Matrix(acs.Strategy(), c);
     const auto cmap_factor = Set(df, cmap_factors[c]);
-
     auto entropy_v = Zero(df);
+    auto entropy_lf_v = Zero(df);
     auto nzeros_v = Zero(df);
+    HWY_ALIGN float lf_mask[MaxVectorSize() / sizeof(float)];
     for (size_t i = 0; i < num_blocks * kDCTBlockSize; i += Lanes(df)) {
+      for (size_t lane = 0; lane < Lanes(df); lane++) {
+        const size_t pos = i + lane;
+        const size_t row = pos / coeff_width;
+        const size_t col = pos % coeff_width;
+        lf_mask[lane] = (row < cy && col < cx) ? 1.0f : 0.0f;
+      }
       const auto in = Load(df, block + c * size + i);
       const auto in_y = Mul(Load(df, block + size + i), cmap_factor);
       const auto im = Load(df, inv_matrix + i);
@@ -433,40 +527,41 @@ Status EstimateEntropy(const AcStrategy& acs, float entropy_mul, size_t x,
       const auto rval = Round(val);
       const auto diff = Sub(val, rval);
       const auto m = Load(df, matrix + i);
+      const auto lf_mask_v = Load(df, lf_mask);
+      const auto hf_mask_v = Sub(Set(df, 1.0f), lf_mask_v);
+      const auto lf_diff = Add(Mul(diff, lf_mask_v), Mul(val, hf_mask_v));
       Store(Mul(m, diff), df, &mem[i]);
+      Store(Mul(m, lf_diff), df, &mem_lf_only[i]);
       const auto q = Abs(rval);
       const auto q_is_zero = Eq(q, Zero(df));
       // We used to have q * C here, but that cost model seems to
-      // be punishing large values more than necessary. Sqrt tries
-      // to avoid large values less aggressively.
-      entropy_v = Add(Sqrt(q), entropy_v);
+      // be punishing large values more than necessary. Sqrt tries to
+      // avoid large values less aggressively.
+      const auto q_cost = Sqrt(q);
+      entropy_v = Add(q_cost, entropy_v);
+      entropy_lf_v = Add(Mul(q_cost, lf_mask_v), entropy_lf_v);
       nzeros_v = Add(nzeros_v, IfThenZeroElse(q_is_zero, Set(df, 1.0f)));
     }
 
-    {
-      float masku_lut[3] = {
-          12.0,
-          0.0,
-          4.0,
-      };
-      auto masku_off = Set(df8, masku_lut[c]);
+    auto accumulate_loss = [&](float* residual, decltype(loss)& total_loss) {
+      TransformToPixels(acs.Strategy(), residual, block,
+                        acs.covered_blocks_x() * kBlockDim, scratch_space);
+      const float masku_lut[3] = {12.0f, 0.0f, 4.0f};
+      const auto masku_off = Set(df8, masku_lut[c]);
       auto lossc = Zero(df8);
-      TransformToPixels(acs.Strategy(), &mem[0], block,
-                        acs.covered_blocks_x() * 8, scratch_space);
-
       for (size_t iy = 0; iy < acs.covered_blocks_y(); iy++) {
         for (size_t ix = 0; ix < acs.covered_blocks_x(); ix++) {
           for (size_t dy = 0; dy < kBlockDim; ++dy) {
             for (size_t dx = 0; dx < kBlockDim; dx += Lanes(df8)) {
               auto in = Load(df8, block +
-                                      (iy * kBlockDim + dy) *
-                                          (acs.covered_blocks_x() * kBlockDim) +
-                                      ix * kBlockDim + dx);
+                                       (iy * kBlockDim + dy) *
+                                           (acs.covered_blocks_x() * kBlockDim) +
+                                       ix * kBlockDim + dx);
               if (x + ix * 8 + dx + Lanes(df8) <= config.mask1x1_xsize) {
-                auto masku =
-                    Add(Load(df8, config.MaskingPtr1x1(x + ix * 8 + dx,
-                                                       y + iy * 8 + dy)),
-                        masku_off);
+                auto masku = Add(
+                    Load(df8, config.MaskingPtr1x1(x + ix * 8 + dx,
+                                                   y + iy * 8 + dy)),
+                    masku_off);
                 in = Mul(masku, in);
                 in = Mul(in, in);
                 in = Mul(in, in);
@@ -478,35 +573,49 @@ Status EstimateEntropy(const AcStrategy& acs, float entropy_mul, size_t x,
         }
       }
       static const double kChannelMul[3] = {
-          pow(8.2, 8.0),
-          pow(1.0, 8.0),
-          pow(1.03, 8.0),
-      };
-      lossc = Mul(Set(df8, kChannelMul[c]), lossc);
-      loss = Add(loss, lossc);
-    }
+          pow(8.2, 8.0), pow(1.0, 8.0), pow(1.03, 8.0)};
+      total_loss = Add(total_loss, Mul(Set(df8, kChannelMul[c]), lossc));
+    };
+
+    accumulate_loss(mem, loss);
+    if (can_be_lf_only) accumulate_loss(mem_lf_only, loss_lf_only);
+
     entropy += config.cost_delta * GetLane(SumOfLanes(df, entropy_v));
-    size_t num_nzeros = GetLane(SumOfLanes(df, nzeros_v));
-    // Add #bit of num_nonzeros, as an estimate of the cost for encoding the
-    // number of non-zeros of the block.
-    size_t nbits = CeilLog2Nonzero(num_nzeros + 1) + 1;
-    // Also add #bit of #bit of num_nonzeros, to estimate the ANS cost, with a
-    // bias.
+    entropy_lf_only +=
+        config.cost_delta * GetLane(SumOfLanes(df, entropy_lf_v));
+    const size_t num_nzeros = GetLane(SumOfLanes(df, nzeros_v));
+    const size_t nbits = CeilLog2Nonzero(num_nzeros + 1) + 1;
     entropy += config.zeros_mul * (CeilLog2Nonzero(nbits + 17) + nbits);
     if (c == 0 && num_blocks >= 2) {
-      // It is X channel (red-green) and we often see ringing
-      // in the large blocks. Let's punish that more here.
-      float w = 1.0 + std::min(3.0, num_blocks / 8.0);
+      const float w = 1.0f + std::min(3.0f, num_blocks / 8.0f);
       entropy *= w;
+      entropy_lf_only *= w;
       loss = Mul(loss, Set(df8, w));
+      loss_lf_only = Mul(loss_lf_only, Set(df8, w));
     }
   }
-  float loss_scalar =
+
+  const float scale = (num_blocks * kDCTBlockSize) / quant_norm16;
+  const float loss_scalar =
       pow(GetLane(SumOfLanes(df8, loss)) / (num_blocks * kDCTBlockSize),
-          1.0f / 8.0f) *
-      (num_blocks * kDCTBlockSize) / quant_norm16;
+          1.0f / 8.0f) * scale;
   entropy *= entropy_mul;
   entropy += config.info_loss_multiplier * loss_scalar;
+
+  if (can_be_lf_only) {
+    const float loss_lf_scalar =
+        pow(GetLane(SumOfLanes(df8, loss_lf_only)) /
+                (num_blocks * kDCTBlockSize),
+            1.0f / 8.0f) *
+        scale;
+    entropy_lf_only *= entropy_mul;
+    entropy_lf_only += config.info_loss_multiplier * loss_lf_scalar;
+    if (entropy_lf_only < entropy) {
+      entropy = entropy_lf_only;
+      use_lf_only = true;
+    }
+  }
+  if (lf_only_out != nullptr) *lf_only_out = use_lf_only;
   return true;
 }
 
@@ -828,7 +937,7 @@ Status ProcessRectACS(const CompressParams& cparams, const ACSConfig& config,
                       const Rect& rect, const ColorCorrelationMap& cmap,
                       float* JXL_RESTRICT block,
                       uint32_t* JXL_RESTRICT quantized,
-                      AcStrategyImage* ac_strategy) {
+                      AcStrategyImage* ac_strategy, ImageB* lf_only) {
   // Main philosophy here:
   // 1. First find best 8x8 transform for each area.
   // 2. Merging them into larger transforms where possibly, but
@@ -1027,32 +1136,54 @@ Status ProcessRectACS(const CompressParams& cparams, const ACSConfig& config,
       }
     }
   }
-  if (cparams.speed_tier >= SpeedTier::kHare) {
-    return true;
-  }
-  // Here we still try to do some non-aligned matching, find a few more
-  // 16X8, 8X16 and 16X16s between the non-2-aligned blocks.
-  for (size_t cy = 0; cy + 1 < rect.ysize(); ++cy) {
-    for (size_t cx = 0; cx + 1 < rect.xsize(); ++cx) {
-      if ((cy | cx) % 2 != 0) {
+  if (cparams.speed_tier < SpeedTier::kHare) {
+    // Here we still try to do some non-aligned matching, find a few more
+    // 16X8, 8X16 and 16X16s between the non-2-aligned blocks.
+    for (size_t cy = 0; cy + 1 < rect.ysize(); ++cy) {
+      for (size_t cx = 0; cx + 1 < rect.xsize(); ++cx) {
+        if ((cy | cx) % 2 != 0) {
+          JXL_RETURN_IF_ERROR(FindBestFirstLevelDivisionForSquare(
+              2, true, bx, by, cx, cy, config, cmap_factors, ac_strategy,
+              entropy_mul16X8, entropy_mul16X16, entropy_estimate, block,
+              scratch_space, quantized));
+        }
+      }
+    }
+    // Non-aligned matching for 32X32, 16X32 and 32X16.
+    size_t step = cparams.speed_tier >= SpeedTier::kTortoise ? 2 : 1;
+    for (size_t cy = 0; cy + 3 < rect.ysize(); cy += step) {
+      for (size_t cx = 0; cx + 3 < rect.xsize(); cx += step) {
+        if ((cy | cx) % 4 == 0) {
+          continue;  // Already tried with loop above (DCT16X32 case).
+        }
         JXL_RETURN_IF_ERROR(FindBestFirstLevelDivisionForSquare(
-            2, true, bx, by, cx, cy, config, cmap_factors, ac_strategy,
-            entropy_mul16X8, entropy_mul16X16, entropy_estimate, block,
+            4, enable_32x32, bx, by, cx, cy, config, cmap_factors, ac_strategy,
+            entropy_mul16X32, entropy_mul32X32, entropy_estimate, block,
             scratch_space, quantized));
       }
     }
   }
-  // Non-aligned matching for 32X32, 16X32 and 32X16.
-  size_t step = cparams.speed_tier >= SpeedTier::kTortoise ? 2 : 1;
-  for (size_t cy = 0; cy + 3 < rect.ysize(); cy += step) {
-    for (size_t cx = 0; cx + 3 < rect.xsize(); cx += step) {
-      if ((cy | cx) % 4 == 0) {
-        continue;  // Already tried with loop above (DCT16X32 case).
+
+  // Re-evaluate each selected transform with the LF-only candidate to retain
+  // the exact per-block decision that ComputeCoefficients will apply later.
+  if (lf_only != nullptr) {
+    for (size_t iy = 0; iy < rect.ysize(); iy++) {
+      const AcStrategyRow row = ac_strategy->ConstRow(by + iy);
+      uint8_t* lf_only_row = lf_only->Row(by + iy) + bx;
+      std::fill(lf_only_row, lf_only_row + rect.xsize(), 0);
+      for (size_t ix = 0; ix < rect.xsize(); ix++) {
+        const AcStrategy acs = row[bx + ix];
+        if (!acs.IsFirstBlock() || !IsLFOnlyDCT(acs.Strategy())) continue;
+        bool use_lf_only = false;
+        float ignored_entropy = 0.0f;
+        const float entropy_mul =
+            EntropyMultiplierForStrategy(acs.Strategy(), butteraugli_target);
+        JXL_RETURN_IF_ERROR(EstimateEntropy(
+            acs, entropy_mul, (bx + ix) * 8, (by + iy) * 8, config,
+            cmap_factors, block, scratch_space, quantized, ignored_entropy,
+            &use_lf_only));
+        lf_only_row[ix] = use_lf_only ? 1 : 0;
       }
-      JXL_RETURN_IF_ERROR(FindBestFirstLevelDivisionForSquare(
-          4, enable_32x32, bx, by, cx, cy, config, cmap_factors, ac_strategy,
-          entropy_mul16X32, entropy_mul32X32, entropy_estimate, block,
-          scratch_space, quantized));
     }
   }
   return true;
@@ -1139,7 +1270,7 @@ Status AcStrategyHeuristics::PrepareForThreads(std::size_t num_threads) {
 Status AcStrategyHeuristics::ProcessRect(const Rect& rect,
                                          const ColorCorrelationMap& cmap,
                                          AcStrategyImage* ac_strategy,
-                                         size_t thread) {
+                                         ImageB* lf_only, size_t thread) {
   // In Cheetah mode, use DCT8 everywhere and uniform quantization.
   if (cparams.speed_tier >= SpeedTier::kCheetah) {
     ac_strategy->FillDCT8(rect);
@@ -1148,7 +1279,8 @@ Status AcStrategyHeuristics::ProcessRect(const Rect& rect,
   return HWY_DYNAMIC_DISPATCH(ProcessRectACS)(
       cparams, config, rect, cmap,
       mem.address<float>() + thread * mem_per_thread,
-      qmem.address<uint32_t>() + thread * qmem_per_thread, ac_strategy);
+      qmem.address<uint32_t>() + thread * qmem_per_thread, ac_strategy,
+      lf_only);
 }
 
 Status AcStrategyHeuristics::Finalize(const FrameDimensions& frame_dim,

@@ -74,7 +74,8 @@ struct AcStrategyHeuristics {
               const ImageF& mask1x1, DequantMatrices* matrices);
   Status PrepareForThreads(std::size_t num_threads);
   Status ProcessRect(const Rect& rect, const ColorCorrelationMap& cmap,
-                     AcStrategyImage* ac_strategy, size_t thread);
+                     AcStrategyImage* ac_strategy, ImageB* lf_only,
+                     size_t thread);
   Status Finalize(const FrameDimensions& frame_dim,
                   const AcStrategyImage& ac_strategy, AuxOut* aux_out);
   JxlMemoryManager* memory_manager;

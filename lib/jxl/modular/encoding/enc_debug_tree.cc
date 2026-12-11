@@ -76,31 +76,31 @@ const char *PredictorName(Predictor p) {
     case Predictor::Zero:
       return "Zero";
     case Predictor::Left:
-      return "Left";
+      return "West";
     case Predictor::Top:
-      return "Top";
+      return "North";
     case Predictor::Average0:
-      return "Avg0";
+      return "AvgW+N";
     case Predictor::Average1:
-      return "Avg1";
+      return "AvgW+NW";
     case Predictor::Average2:
-      return "Avg2";
+      return "AvgN+NW";
     case Predictor::Average3:
-      return "Avg3";
+      return "AvgN+NE";
     case Predictor::Average4:
-      return "Avg4";
+      return "AvgAll";
     case Predictor::Select:
-      return "Sel";
+      return "Select";
     case Predictor::Gradient:
-      return "Grd";
+      return "Gradient";
     case Predictor::Weighted:
-      return "Wgh";
+      return "Weighted";
     case Predictor::TopLeft:
-      return "TopL";
+      return "NW";
     case Predictor::TopRight:
-      return "TopR";
+      return "NE";
     case Predictor::LeftLeft:
-      return "LL";
+      return "WW";
     default:
       return "INVALID";
   };
@@ -140,7 +140,7 @@ std::string PropertyName(size_t i) {
     case 14:
       return "W-WW";
     case 15:
-      return "WGH";
+      return "max_error";
     default:
       return "ch[" + ToString(15 - static_cast<int>(i)) + "]";
   }

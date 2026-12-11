@@ -23,7 +23,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -1038,16 +1037,25 @@ jxl::Status SaveDebugImage(const char* label, size_t xsize, size_t ysize,
   if (!encoder) return JXL_FAILURE("PNG/APNG support is unavailable");
 
   jxl::extras::PackedPixelFile debug_ppf;
-  JxlPixelFormat format{3, JXL_TYPE_UINT16, JXL_BIG_ENDIAN, 0};
+  // DumpImage() normalizes to 16-bit RGB. Store debug PNGs as 8-bit RGB;
+  // 24-bit output is sufficient for these visualizations.
+  JxlPixelFormat format{3, JXL_TYPE_UINT8, JXL_BIG_ENDIAN, 0};
   JXL_ASSIGN_OR_RETURN(
       jxl::extras::PackedFrame frame,
       jxl::extras::PackedFrame::Create(xsize, ysize, format));
-  std::memcpy(frame.color.pixels(), pixels, 6 * xsize * ysize);
+  const uint8_t* input_bytes = reinterpret_cast<const uint8_t*>(pixels);
+  uint8_t* output_pixels = static_cast<uint8_t*>(frame.color.pixels());
+  const size_t num_samples = 3 * xsize * ysize;
+  for (size_t i = 0; i < num_samples; ++i) {
+    const uint16_t sample = (static_cast<uint16_t>(input_bytes[2 * i]) << 8) |
+                            static_cast<uint16_t>(input_bytes[2 * i + 1]);
+    output_pixels[i] = static_cast<uint8_t>((sample + 128) / 257);
+  }
   debug_ppf.frames.emplace_back(std::move(frame));
   debug_ppf.info.xsize = xsize;
   debug_ppf.info.ysize = ysize;
   debug_ppf.info.num_color_channels = 3;
-  debug_ppf.info.bits_per_sample = 16;
+  debug_ppf.info.bits_per_sample = 8;
   debug_ppf.color_encoding = *color;
 
   jxl::extras::EncodedImage encoded;

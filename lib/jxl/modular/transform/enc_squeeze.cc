@@ -7,8 +7,10 @@
 
 #include <jxl/memory_manager.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <utility>
 #include <vector>
@@ -16,6 +18,8 @@
 #include "lib/jxl/base/compiler_specific.h"
 #include "lib/jxl/base/data_parallel.h"
 #include "lib/jxl/base/status.h"
+#include "lib/jxl/enc_debug_image.h"
+#include "lib/jxl/enc_params.h"
 #include "lib/jxl/modular/modular_image.h"
 #include "lib/jxl/modular/transform/squeeze.h"
 #include "lib/jxl/modular/transform/squeeze_params.h"
@@ -24,7 +28,7 @@ namespace jxl {
 
 #define AVERAGE(X, Y) (((X) + (Y) + (((X) > (Y)) ? 1 : 0)) >> 1)
 
-Status FwdHSqueeze(Image &input, int c, int rc) {
+Status FwdHSqueeze(Image &input, int c, int rc, size_t pass) {
   const Channel &chin = input.channel[c];
   JxlMemoryManager *memory_manager = input.memory_manager();
   int new_hshift = (chin.hshift >= 0) ? chin.hshift + 1 : chin.hshift;
@@ -40,6 +44,10 @@ Status FwdHSqueeze(Image &input, int c, int rc) {
                                        chout.h, new_hshift, chin.vshift));
   chout.component = chin.component;
   chout_residual.component = chin.component;
+  chout.squeeze_debug_type = SqueezeDebugType::kHorizontalAverage;
+  chout_residual.squeeze_debug_type = SqueezeDebugType::kHorizontalResidual;
+  chout.squeeze_debug_pass = pass;
+  chout_residual.squeeze_debug_pass = pass;
 
   for (size_t y = 0; y < chout.h; y++) {
     const pixel_type *JXL_RESTRICT p_in = chin.Row(y);
@@ -76,7 +84,7 @@ Status FwdHSqueeze(Image &input, int c, int rc) {
   return true;
 }
 
-Status FwdVSqueeze(Image &input, int c, int rc) {
+Status FwdVSqueeze(Image &input, int c, int rc, size_t pass) {
   const Channel &chin = input.channel[c];
   JxlMemoryManager *memory_manager = input.memory_manager();
   int new_vshift = (chin.vshift >= 0) ? chin.vshift + 1 : chin.vshift;
@@ -92,6 +100,10 @@ Status FwdVSqueeze(Image &input, int c, int rc) {
                                        chin.hshift, new_vshift));
   chout.component = chin.component;
   chout_residual.component = chin.component;
+  chout.squeeze_debug_type = SqueezeDebugType::kVerticalAverage;
+  chout_residual.squeeze_debug_type = SqueezeDebugType::kVerticalResidual;
+  chout.squeeze_debug_pass = pass;
+  chout_residual.squeeze_debug_pass = pass;
 
   ptrdiff_t onerow_in = chin.plane.PixelsPerRow();
   for (size_t y = 0; y < chout_residual.h; y++) {
@@ -135,30 +147,52 @@ Status FwdVSqueeze(Image &input, int c, int rc) {
 }
 
 Status FwdSqueeze(Image &input, std::vector<SqueezeParams> parameters,
-                  ThreadPool *pool) {
+                  ThreadPool *pool, const CompressParams *cparams) {
   if (parameters.empty()) {
     DefaultSqueezeParameters(&parameters, input);
   }
-  // if nothing to do, don't do squeeze
   if (parameters.empty()) return false;
-  for (auto &parameter : parameters) {
+
+  const bool want_debug = cparams != nullptr && WantDebugOutput(*cparams);
+  static std::atomic<size_t> next_dump_pass{0};
+  for (const auto &parameter : parameters) {
+    const size_t pass = want_debug
+                            ? next_dump_pass.fetch_add(
+                                  1, std::memory_order_relaxed)
+                            : 0;
     JXL_RETURN_IF_ERROR(
         CheckMetaSqueezeParams(parameter, input.channel.size()));
-    bool horizontal = parameter.horizontal;
-    bool in_place = parameter.in_place;
-    uint32_t beginc = parameter.begin_c;
-    uint32_t endc = parameter.begin_c + parameter.num_c - 1;
-    uint32_t offset;
-    if (in_place) {
-      offset = endc + 1;
-    } else {
-      offset = input.channel.size();
-    }
+    const bool horizontal = parameter.horizontal;
+    const bool in_place = parameter.in_place;
+    const uint32_t beginc = parameter.begin_c;
+    const uint32_t endc = parameter.begin_c + parameter.num_c - 1;
+    const uint32_t offset = in_place ? endc + 1 : input.channel.size();
+
     for (uint32_t c = beginc; c <= endc; c++) {
+      const uint32_t rc = offset + c - beginc;
       if (horizontal) {
-        JXL_RETURN_IF_ERROR(FwdHSqueeze(input, c, offset + c - beginc));
+        JXL_RETURN_IF_ERROR(FwdHSqueeze(input, c, rc, pass));
       } else {
-        JXL_RETURN_IF_ERROR(FwdVSqueeze(input, c, offset + c - beginc));
+        JXL_RETURN_IF_ERROR(FwdVSqueeze(input, c, rc, pass));
+      }
+
+      if (want_debug) {
+        char filename[128];
+        const Channel& average = input.channel[c];
+        if (average.w != 0 && average.h != 0) {
+          snprintf(filename, sizeof(filename), "squeeze_%03zu_c%u_%s_avg",
+                   pass, c, horizontal ? "h" : "v");
+          JXL_RETURN_IF_ERROR(
+              DumpPlaneNormalized(*cparams, filename, average.plane));
+        }
+        const Channel& residual = input.channel[rc];
+        if (residual.w != 0 && residual.h != 0) {
+          snprintf(filename, sizeof(filename),
+                   "squeeze_%03zu_c%u_%s_residual", pass, c,
+                   horizontal ? "h" : "v");
+          JXL_RETURN_IF_ERROR(
+              DumpPlaneNormalized(*cparams, filename, residual.plane));
+        }
       }
     }
   }

@@ -21,12 +21,13 @@
 namespace jxl {
 
 Status TransformForward(Transform &t, Image &input,
-                        const weighted::Header &wp_header, ThreadPool *pool) {
+                        const weighted::Header &wp_header, ThreadPool *pool,
+                        const CompressParams *cparams) {
   switch (t.id) {
     case TransformId::kRCT:
       return FwdRct(input, t.begin_c, t.rct_type, pool);
     case TransformId::kSqueeze:
-      return FwdSqueeze(input, t.squeezes, pool);
+      return FwdSqueeze(input, t.squeezes, pool, cparams);
     case TransformId::kPalette:
       return FwdPalette(input, t.begin_c, t.begin_c + t.num_c - 1, t.nb_colors,
                         t.nb_deltas, t.ordered_palette, t.lossy_palette,

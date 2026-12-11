@@ -5,7 +5,10 @@
 
 #include "lib/jxl/modular/encoding/enc_debug_tree.h"
 
+#include <array>
+#include <cstddef>
 #include <cinttypes>  // PRId64
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -17,6 +20,55 @@
 #include "lib/jxl/modular/options.h"
 
 namespace jxl {
+
+std::array<uint8_t, 3> PredictorColor(Predictor p) {
+  switch (p) {
+    case Predictor::Zero:
+      return {{0, 0, 0}};
+    case Predictor::Left:
+      return {{255, 0, 0}};
+    case Predictor::Top:
+      return {{0, 200, 200}};
+    case Predictor::TopLeft:
+      return {{0, 128, 255}};
+    case Predictor::TopRight:
+      return {{0, 255, 128}};
+    case Predictor::Average0:
+      return {{255, 200, 128}};
+    case Predictor::Average1:
+      return {{200, 0, 200}};
+    case Predictor::Average2:
+      return {{0, 180, 255}};
+    case Predictor::Average3:
+      return {{0, 255, 180}};
+    case Predictor::Average4:
+      return {{127, 127, 255}};
+    case Predictor::Select:
+      return {{255, 200, 200}};
+    case Predictor::Gradient:
+      return {{100, 130, 150}};
+    case Predictor::Weighted:
+      return {{100, 70, 50}};
+    case Predictor::LeftLeft:
+      return {{255, 150, 150}};
+    default:
+      return {{255, 255, 255}};
+  }
+}
+
+std::array<int, 3> ContextColor(int ctx) {
+  static constexpr std::array<std::array<float, 3>, 8> stops = {{
+      {{0, 0, 0}},       {{255, 0, 0}},     {{255, 255, 0}},
+      {{200, 255, 255}}, {{255, 200, 255}}, {{100, 100, 255}},
+      {{150, 150, 150}}, {{0, 0, 0}},
+  }};
+  size_t i = ctx / 8;
+  float f = ctx / 8.0f - i;
+  if (i >= stops.size() - 1) i = stops.size() - 2;
+  return {{static_cast<int>(stops[i][0] * (1.0 - f) + stops[i + 1][0] * f),
+           static_cast<int>(stops[i][1] * (1.0 - f) + stops[i + 1][1] * f),
+           static_cast<int>(stops[i][2] * (1.0 - f) + stops[i + 1][2] * f)}};
+}
 
 namespace {
 const char *PredictorName(Predictor p) {
@@ -98,17 +150,32 @@ std::string PropertyName(size_t i) {
 
 void PrintTree(const Tree &tree, const std::string &path) {
   FILE *f = fopen((path + ".dot").c_str(), "w");
-  fprintf(f, "graph{\n");
+  if (f == nullptr) return;
+  fprintf(f, "digraph{\n");
   for (size_t cur = 0; cur < tree.size(); cur++) {
     if (tree[cur].property < 0) {
-      fprintf(f, "n%05" PRIuS " [label=\"%s%+" PRId64 " (x%u)\"];\n", cur,
-              PredictorName(tree[cur].predictor), tree[cur].predictor_offset,
-              tree[cur].multiplier);
+      const auto predictor_color = PredictorColor(tree[cur].predictor);
+      const auto context_color = ContextColor(tree[cur].lchild);
+      fprintf(f, "n%05" PRIuS " [label=\"%s", cur,
+              PredictorName(tree[cur].predictor));
+      if (tree[cur].predictor_offset != 0 || tree[cur].multiplier != 1) {
+        fprintf(f, "%+" PRId64 " (x%u)", tree[cur].predictor_offset,
+                tree[cur].multiplier);
+      }
+      fprintf(f,
+              "\",style=\"filled\",penwidth=4,"
+              "fillcolor=\"#%02X%02X%02X\",color=\"#%02X%02X%02X\","
+              "fontcolor=\"%s\"];\n",
+              predictor_color[0], predictor_color[1], predictor_color[2],
+              context_color[0], context_color[1], context_color[2],
+              tree[cur].predictor == Predictor::Zero ? "#FFFFFF" : "#000000");
     } else {
-      fprintf(f, "n%05" PRIuS " [label=\"%s>%d\"];\n", cur,
-              PropertyName(tree[cur].property).c_str(), tree[cur].splitval);
-      fprintf(f, "n%05" PRIuS " -- n%05d;\n", cur, tree[cur].lchild);
-      fprintf(f, "n%05" PRIuS " -- n%05d;\n", cur, tree[cur].rchild);
+      fprintf(f, "n%05" PRIuS " [label=\"%s > %d\",shape=\"diamond\"];\n",
+              cur, PropertyName(tree[cur].property).c_str(), tree[cur].splitval);
+      fprintf(f, "n%05" PRIuS " -> n%05d [label=\"yes\"];\n", cur,
+              tree[cur].lchild);
+      fprintf(f, "n%05" PRIuS " -> n%05d [label=\"no\"];\n", cur,
+              tree[cur].rchild);
     }
   }
   fprintf(f, "}\n");

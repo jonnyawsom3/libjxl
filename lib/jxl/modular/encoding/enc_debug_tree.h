@@ -6,12 +6,16 @@
 #ifndef LIB_JXL_MODULAR_ENCODING_ENC_DEBUG_TREE_H_
 #define LIB_JXL_MODULAR_ENCODING_ENC_DEBUG_TREE_H_
 
+#include <array>
+#include <cstdint>
 #include <string>
 
 #include "lib/jxl/modular/encoding/dec_ma.h"
 
 namespace jxl {
 
+std::array<uint8_t, 3> PredictorColor(Predictor predictor);
+std::array<int, 3> ContextColor(int context);
 void PrintTree(const Tree &tree, const std::string &path);
 
 }  // namespace jxl

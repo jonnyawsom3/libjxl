@@ -15,8 +15,10 @@
 
 namespace jxl {
 
+struct CompressParams;
+
 Status FwdSqueeze(Image &input, std::vector<SqueezeParams> parameters,
-                  ThreadPool *pool);
+                  ThreadPool *pool, const CompressParams *cparams = nullptr);
 
 }  // namespace jxl
 

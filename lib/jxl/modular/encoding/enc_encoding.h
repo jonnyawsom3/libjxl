@@ -20,6 +20,7 @@
 namespace jxl {
 
 struct AuxOut;
+struct CompressParams;
 enum class LayerType : uint8_t;
 struct GroupHeader;
 
@@ -35,12 +36,14 @@ StatusOr<Tree> LearnTree(
 Status ModularGenericCompress(const Image &image, const ModularOptions &opts,
                               BitWriter &writer, AuxOut *aux_out = nullptr,
                               LayerType layer = static_cast<LayerType>(0),
-                              size_t group_id = 0);
+                              size_t group_id = 0,
+                              const CompressParams *cparams = nullptr);
 
 // For encoding with a given tree.
 Status ModularCompress(const Image &image, const ModularOptions &opts,
                        size_t group_id, const Tree &tree, GroupHeader &header,
-                       std::vector<Token> &tokens, size_t *width);
+                       std::vector<Token> &tokens, size_t *width,
+                       const CompressParams *cparams = nullptr);
 }  // namespace jxl
 
 #endif  // LIB_JXL_MODULAR_ENCODING_ENC_ENCODING_H_

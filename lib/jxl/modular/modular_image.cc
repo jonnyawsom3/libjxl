@@ -97,6 +97,8 @@ StatusOr<Image> Image::Clone(const Image &that) {
 
     JXL_RETURN_IF_ERROR(CopyImageTo(ch.plane, &a.plane));
     a.component = ch.component;
+    a.squeeze_debug_type = ch.squeeze_debug_type;
+    a.squeeze_debug_pass = ch.squeeze_debug_pass;
     clone.channel.push_back(std::move(a));
   }
   return clone;

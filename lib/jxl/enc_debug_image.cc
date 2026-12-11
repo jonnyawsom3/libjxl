@@ -83,13 +83,16 @@ Status DumpPlaneNormalizedT(const CompressParams& cparams, const char* label,
   JXL_ASSIGN_OR_RETURN(
       Image3B normalized,
       Image3B::Create(memory_manager, image.xsize(), image.ysize()));
+  const double lo = static_cast<double>(min);
+  const double range = static_cast<double>(max) - lo;
+  const double mul = range == 0 ? 0 : (255.0 / range);
   for (size_t c = 0; c < 3; ++c) {
-    float mul = min == max ? 0 : (255.0f / (max - min));
     for (size_t y = 0; y < image.ysize(); ++y) {
       const T* JXL_RESTRICT row_in = image.ConstRow(y);
       uint8_t* JXL_RESTRICT row_out = normalized.PlaneRow(c, y);
       for (size_t x = 0; x < image.xsize(); ++x) {
-        row_out[x] = static_cast<uint8_t>((row_in[x] - min) * mul);
+        row_out[x] = static_cast<uint8_t>(
+            (static_cast<double>(row_in[x]) - lo) * mul);
       }
     }
   }
@@ -131,6 +134,11 @@ Status DumpPlaneNormalized(const CompressParams& cparams, const char* label,
 
 Status DumpPlaneNormalized(const CompressParams& cparams, const char* label,
                            const Plane<uint8_t>& image) {
+  return DumpPlaneNormalizedT(cparams, label, image);
+}
+
+Status DumpPlaneNormalized(const CompressParams& cparams, const char* label,
+                           const Plane<int32_t>& image) {
   return DumpPlaneNormalizedT(cparams, label, image);
 }
 

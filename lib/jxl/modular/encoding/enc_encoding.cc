@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <limits>
 #include <queue>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -25,11 +26,14 @@
 #include "lib/jxl/enc_aux_out.h"
 #include "lib/jxl/enc_bit_writer.h"
 #include "lib/jxl/enc_fields.h"
+#include "lib/jxl/enc_debug_image.h"
+#include "lib/jxl/enc_params.h"
 #include "lib/jxl/fields.h"
 #include "lib/jxl/image.h"
 #include "lib/jxl/image_ops.h"
 #include "lib/jxl/modular/encoding/context_predict.h"
 #include "lib/jxl/modular/encoding/dec_ma.h"
+#include "lib/jxl/modular/encoding/enc_debug_tree.h"
 #include "lib/jxl/modular/encoding/enc_ma.h"
 #include "lib/jxl/modular/encoding/encoding.h"
 #include "lib/jxl/modular/encoding/ma_common.h"
@@ -40,32 +44,30 @@
 namespace jxl {
 
 namespace {
-// Plot tree (if enabled) and predictor usage map.
-constexpr bool kWantDebug = true;
-// constexpr bool kPrintTree = false;
-
-inline std::array<uint8_t, 3> PredictorColor(Predictor p) {
-  switch (p) {
-    case Predictor::Zero:
-      return {{0, 0, 0}};
-    case Predictor::Left:
-      return {{255, 0, 0}};
-    case Predictor::Top:
-      return {{0, 255, 0}};
-    case Predictor::Average0:
-      return {{0, 0, 255}};
-    case Predictor::Average4:
-      return {{192, 128, 128}};
-    case Predictor::Select:
-      return {{255, 255, 0}};
-    case Predictor::Gradient:
-      return {{255, 0, 255}};
-    case Predictor::Weighted:
-      return {{0, 255, 255}};
-      // TODO(jon)
-    default:
-      return {{255, 255, 255}};
-  };
+// Prefix group-level debug images with the squeeze operation that produced
+// this channel, when applicable.
+std::string SqueezeDebugPrefix(const Channel &channel) {
+  std::string prefix;
+  switch (channel.squeeze_debug_type) {
+    case SqueezeDebugType::kHorizontalAverage:
+      prefix = "h_avg_";
+      break;
+    case SqueezeDebugType::kHorizontalResidual:
+      prefix = "h_residual_";
+      break;
+    case SqueezeDebugType::kVerticalAverage:
+      prefix = "v_avg_";
+      break;
+    case SqueezeDebugType::kVerticalResidual:
+      prefix = "v_residual_";
+      break;
+    case SqueezeDebugType::kNone:
+      return "";
+  }
+  std::string pass = ToString(channel.squeeze_debug_pass);
+  prefix = "squeeze_" + std::string(pass.size() < 3 ? 3 - pass.size() : 0, '0') +
+           pass + "_" + prefix;
+  return prefix;
 }
 
 // `cutoffs` must be sorted.
@@ -238,17 +240,38 @@ StatusOr<Tree> LearnTree(
 Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
                                  const weighted::Header &wp_header,
                                  const Tree &global_tree, Token **tokenpp,
-                                 size_t group_id, bool skip_encoder_fast_path) {
+                                 size_t group_id, bool skip_encoder_fast_path,
+                                 const CompressParams *cparams) {
   const Channel &channel = image.channel[chan];
   JxlMemoryManager *memory_manager = channel.memory_manager();
   Token *tokenp = *tokenpp;
   JXL_ENSURE(channel.w != 0 && channel.h != 0);
 
-  Image3F predictor_img;
-  if (kWantDebug) {
+  const bool want_debug = cparams != nullptr && WantDebugOutput(*cparams);
+  Image3B predictor_img;
+  Image3B residual_img;
+  Image3B context_img;
+  if (want_debug) {
     JXL_ASSIGN_OR_RETURN(predictor_img,
-                         Image3F::Create(memory_manager, channel.w, channel.h));
+                         Image3B::Create(memory_manager, channel.w, channel.h));
+    JXL_ASSIGN_OR_RETURN(residual_img,
+                         Image3B::Create(memory_manager, channel.w, channel.h));
+    JXL_ASSIGN_OR_RETURN(context_img,
+                         Image3B::Create(memory_manager, channel.w, channel.h));
   }
+  auto write_debug_pixel = [&](size_t x, size_t y, Predictor predictor,
+                               pixel_type_w residual, int context) {
+    if (!want_debug) return;
+    const auto predictor_color = PredictorColor(predictor);
+    const auto context_color = ContextColor(context);
+    const uint8_t residual_color = static_cast<uint8_t>(
+        std::min<uint32_t>(PackSigned(static_cast<int32_t>(residual)), 255));
+    for (size_t c = 0; c < 3; c++) {
+      predictor_img.PlaneRow(c, y)[x] = predictor_color[c];
+      residual_img.PlaneRow(c, y)[x] = residual_color;
+      context_img.PlaneRow(c, y)[x] = static_cast<uint8_t>(context_color[c]);
+    }
+  };
 
   JXL_DEBUG_V(6,
               "Encoding %" PRIuS "x%" PRIuS
@@ -279,10 +302,6 @@ Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
   }
 
   if (is_wp_only && !skip_encoder_fast_path) {
-    for (size_t c = 0; c < 3; c++) {
-      FillImage(static_cast<float>(PredictorColor(Predictor::Weighted)[c]),
-                &predictor_img.Plane(c));
-    }
     const ptrdiff_t onerow = channel.plane.PixelsPerRow();
     weighted::State wp_state(wp_header, channel.w, channel.h);
     Properties properties(1);
@@ -304,6 +323,7 @@ Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
             jxl::Clamp1(properties[0], -kPropRangeFast, kPropRangeFast - 1);
         uint32_t ctx_id = tree_lut->context_lookup[pos];
         pixel_type_w residual = static_cast<pixel_type_w>(r[x]) - guess;
+        write_debug_pixel(x, y, Predictor::Weighted, residual, ctx_id);
         *tokenp++ = Token(ctx_id, PackSigned(static_cast<int32_t>(residual)));
         wp_state.UpdateErrors(r[x], x, y, channel.w);
       }
@@ -311,10 +331,6 @@ Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
   } else if (tree.size() == 1 && tree[0].predictor == Predictor::Gradient &&
              tree[0].multiplier == 1 && tree[0].predictor_offset == 0 &&
              !skip_encoder_fast_path) {
-    for (size_t c = 0; c < 3; c++) {
-      FillImage(static_cast<float>(PredictorColor(Predictor::Gradient)[c]),
-                &predictor_img.Plane(c));
-    }
     const ptrdiff_t onerow = channel.plane.PixelsPerRow();
     for (size_t y = 0; y < channel.h; y++) {
       const pixel_type *JXL_RESTRICT r = channel.Row(y);
@@ -324,15 +340,13 @@ Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
         pixel_type_w topleft = (x && y ? *(r + x - 1 - onerow) : left);
         pixel_type_w guess = ClampedGradient(top, left, topleft);
         pixel_type_w residual = static_cast<pixel_type_w>(r[x]) - guess;
+        write_debug_pixel(x, y, Predictor::Gradient, residual,
+                          tree[0].childID);
         *tokenp++ =
             Token(tree[0].childID, PackSigned(static_cast<int32_t>(residual)));
       }
     }
   } else if (is_gradient_only && !skip_encoder_fast_path) {
-    for (size_t c = 0; c < 3; c++) {
-      FillImage(static_cast<float>(PredictorColor(Predictor::Gradient)[c]),
-                &predictor_img.Plane(c));
-    }
     const ptrdiff_t onerow = channel.plane.PixelsPerRow();
     for (size_t y = 0; y < channel.h; y++) {
       const pixel_type *JXL_RESTRICT r = channel.Row(y);
@@ -347,19 +361,17 @@ Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
                        jxl::Clamp1(prop, -kPropRangeFast, kPropRangeFast - 1);
         uint32_t ctx_id = tree_lut->context_lookup[pos];
         pixel_type_w residual = static_cast<pixel_type_w>(r[x]) - guess;
+        write_debug_pixel(x, y, Predictor::Gradient, residual, ctx_id);
         *tokenp++ = Token(ctx_id, PackSigned(static_cast<int32_t>(residual)));
       }
     }
   } else if (tree.size() == 1 && tree[0].predictor == Predictor::Zero &&
              tree[0].multiplier == 1 && tree[0].predictor_offset == 0 &&
              !skip_encoder_fast_path) {
-    for (size_t c = 0; c < 3; c++) {
-      FillImage(static_cast<float>(PredictorColor(Predictor::Zero)[c]),
-                &predictor_img.Plane(c));
-    }
     for (size_t y = 0; y < channel.h; y++) {
       const pixel_type *JXL_RESTRICT p = channel.Row(y);
       for (size_t x = 0; x < channel.w; x++) {
+        write_debug_pixel(x, y, Predictor::Zero, p[x], tree[0].childID);
         *tokenp++ = Token(tree[0].childID, PackSigned(p[x]));
       }
     }
@@ -367,10 +379,6 @@ Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
              (tree[0].multiplier & (tree[0].multiplier - 1)) == 0 &&
              tree[0].predictor_offset == 0 && !skip_encoder_fast_path) {
     // multiplier is a power of 2.
-    for (size_t c = 0; c < 3; c++) {
-      FillImage(static_cast<float>(PredictorColor(tree[0].predictor)[c]),
-                &predictor_img.Plane(c));
-    }
     uint32_t mul_shift =
         FloorLog2Nonzero(static_cast<uint32_t>(tree[0].multiplier));
     const ptrdiff_t onerow = channel.plane.PixelsPerRow();
@@ -380,6 +388,7 @@ Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
         PredictionResult pred = PredictNoTreeNoWP(channel.w, r + x, onerow, x,
                                                   y, tree[0].predictor);
         pixel_type_w residual = r[x] - pred.guess;
+        write_debug_pixel(x, y, pred.predictor, residual, tree[0].childID);
         JXL_DASSERT((residual >> mul_shift) * tree[0].multiplier == residual);
         *tokenp++ = Token(tree[0].childID, PackSigned(residual >> mul_shift));
       }
@@ -395,23 +404,13 @@ Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
     for (size_t y = 0; y < channel.h; y++) {
       const pixel_type *JXL_RESTRICT p = channel.Row(y);
       PrecomputeReferences(channel, y, image, chan, &references);
-      float *pred_img_row[3];
-      if (kWantDebug) {
-        for (size_t c = 0; c < 3; c++) {
-          pred_img_row[c] = predictor_img.PlaneRow(c, y);
-        }
-      }
       InitPropsRow(&properties, static_props, y);
       for (size_t x = 0; x < channel.w; x++) {
         PredictionResult res =
             PredictTreeNoWP(&properties, channel.w, p + x, onerow, x, y,
                             tree_lookup, references);
-        if (kWantDebug) {
-          for (size_t i = 0; i < 3; i++) {
-            pred_img_row[i][x] = PredictorColor(res.predictor)[i];
-          }
-        }
         pixel_type_w residual = p[x] - res.guess;
+        write_debug_pixel(x, y, res.predictor, residual, res.context);
         JXL_DASSERT(residual % res.multiplier == 0);
         *tokenp++ = Token(res.context, PackSigned(residual / res.multiplier));
       }
@@ -427,37 +426,29 @@ Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
     for (size_t y = 0; y < channel.h; y++) {
       const pixel_type *JXL_RESTRICT p = channel.Row(y);
       PrecomputeReferences(channel, y, image, chan, &references);
-      float *pred_img_row[3];
-      if (kWantDebug) {
-        for (size_t c = 0; c < 3; c++) {
-          pred_img_row[c] = predictor_img.PlaneRow(c, y);
-        }
-      }
       InitPropsRow(&properties, static_props, y);
       for (size_t x = 0; x < channel.w; x++) {
         PredictionResult res =
             PredictTreeWP(&properties, channel.w, p + x, onerow, x, y,
                           tree_lookup, references, &wp_state);
-        if (kWantDebug) {
-          for (size_t i = 0; i < 3; i++) {
-            pred_img_row[i][x] = PredictorColor(res.predictor)[i];
-          }
-        }
         pixel_type_w residual = p[x] - res.guess;
+        write_debug_pixel(x, y, res.predictor, residual, res.context);
         JXL_DASSERT(residual % res.multiplier == 0);
         *tokenp++ = Token(res.context, PackSigned(residual / res.multiplier));
         wp_state.UpdateErrors(p[x], x, y, channel.w);
       }
     }
   }
-  /* TODO(szabadka): Add cparams to the call stack here.
-  if (kWantDebug && WantDebugOutput(cparams)) {
-    DumpImage(
-        cparams,
-        ("pred_" + ToString(group_id) + "_" + ToString(chan)).c_str(),
-        predictor_img);
+  if (want_debug) {
+    const std::string prefix = SqueezeDebugPrefix(channel) + ToString(chan) +
+                               "-" + ToString(group_id) + "-";
+    JXL_RETURN_IF_ERROR(DumpImage(*cparams, (prefix + "Predictors").c_str(),
+                                  predictor_img));
+    JXL_RETURN_IF_ERROR(DumpImage(*cparams, (prefix + "Residuals").c_str(),
+                                  residual_img));
+    JXL_RETURN_IF_ERROR(DumpImage(*cparams, (prefix + "Context").c_str(),
+                                  context_img));
   }
-  */
   *tokenpp = tokenp;
   return true;
 }
@@ -635,7 +626,8 @@ StatusOr<Tree> LearnTree(
 
 Status ModularCompress(const Image &image, const ModularOptions &options,
                        size_t group_id, const Tree &tree, GroupHeader &header,
-                       std::vector<Token> &tokens, size_t *width) {
+                       std::vector<Token> &tokens, size_t *width,
+                       const CompressParams *cparams) {
   size_t nb_channels = image.channel.size();
 
   if (image.w == 0 || image.h == 0 || nb_channels < 1)
@@ -653,6 +645,9 @@ Status ModularCompress(const Image &image, const ModularOptions &options,
   }
   header.transforms = image.transform;
   header.use_global_tree = true;
+  if (cparams != nullptr && WantDebugOutput(*cparams)) {
+    PrintTree(tree, "tree_" + ToString(group_id));
+  }
 
   size_t image_width = 0;
   size_t total_tokens = 0;
@@ -684,7 +679,8 @@ Status ModularCompress(const Image &image, const ModularOptions &options,
       }
       JXL_RETURN_IF_ERROR(
           EncodeModularChannelMAANS(image, i, header.wp_header, tree, &tokenp,
-                                    group_id, options.skip_encoder_fast_path));
+                                    group_id, options.skip_encoder_fast_path,
+                                    cparams));
     }
     // Make sure we actually wrote all tokens
     JXL_ENSURE(tokenp == tokens.data() + tokens.size());
@@ -697,7 +693,8 @@ Status ModularCompress(const Image &image, const ModularOptions &options,
 
 Status ModularGenericCompress(const Image &image, const ModularOptions &opts,
                               BitWriter &writer, AuxOut *aux_out,
-                              LayerType layer, size_t group_id) {
+                              LayerType layer, size_t group_id,
+                              const CompressParams *cparams) {
   size_t nb_channels = image.channel.size();
 
   if (image.w == 0 || image.h == 0 || nb_channels < 1)
@@ -752,10 +749,6 @@ Status ModularGenericCompress(const Image &image, const ModularOptions &opts,
   JXL_ENSURE(tree.size() == decoded_tree.size());
   tree = std::move(decoded_tree);
 
-  /* TODO(szabadka) Add text output callback
-  if (kWantDebug && kPrintTree && WantDebugOutput(aux_out)) {
-    PrintTree(*tree, aux_out->debug_prefix + "/tree_" + ToString(group_id));
-  } */
 
   // Write tree
   EntropyEncodingData code;
@@ -772,7 +765,7 @@ Status ModularGenericCompress(const Image &image, const ModularOptions &opts,
   // it puts `use_global_tree = true` in the header, but this is not used
   // further
   JXL_RETURN_IF_ERROR(ModularCompress(image, options, group_id, tree, header,
-                                      tokens[0], &image_width));
+                                      tokens[0], &image_width, cparams));
 
   // Write data
   code = {};

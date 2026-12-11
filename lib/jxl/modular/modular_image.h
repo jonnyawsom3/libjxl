@@ -27,6 +27,14 @@ typedef int32_t pixel_type;  // can use int16_t if it's only for 8-bit images.
 
 typedef int64_t pixel_type_w;
 
+enum class SqueezeDebugType : uint8_t {
+  kNone,
+  kHorizontalAverage,
+  kHorizontalResidual,
+  kVerticalAverage,
+  kVerticalResidual,
+};
+
 namespace weighted {
 struct Header;
 }
@@ -37,6 +45,8 @@ class Channel {
   size_t w, h;
   int hshift, vshift;  // w ~= image.w >> hshift;  h ~= image.h >> vshift
   int component = -1;
+  SqueezeDebugType squeeze_debug_type = SqueezeDebugType::kNone;
+  size_t squeeze_debug_pass = 0;
   Channel(const Channel& other) = delete;
   Channel& operator=(const Channel& other) = delete;
 
@@ -50,6 +60,8 @@ class Channel {
     hshift = other.hshift;
     vshift = other.vshift;
     component = other.component;
+    squeeze_debug_type = other.squeeze_debug_type;
+    squeeze_debug_pass = other.squeeze_debug_pass;
     plane = std::move(other.plane);
     return *this;
   }

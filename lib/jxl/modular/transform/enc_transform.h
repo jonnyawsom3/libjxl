@@ -13,8 +13,11 @@
 
 namespace jxl {
 
+struct CompressParams;
+
 Status TransformForward(Transform &t, Image &input,
-                        const weighted::Header &wp_header, ThreadPool *pool);
+                        const weighted::Header &wp_header, ThreadPool *pool,
+                        const CompressParams *cparams = nullptr);
 
 void compute_minmax(const Channel &ch, pixel_type *min, pixel_type *max);
 

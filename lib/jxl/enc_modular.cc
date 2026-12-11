@@ -311,13 +311,14 @@ float EstimateWPCost(const Image& img, size_t i) {
 
 bool do_transform(Image& image, const Transform& tr,
                   const weighted::Header& wp_header,
-                  jxl::ThreadPool* pool = nullptr, bool force_jxlart = false) {
+                  jxl::ThreadPool* pool = nullptr, bool force_jxlart = false,
+                  const CompressParams* cparams = nullptr) {
   Transform t = tr;
   bool did_it = true;
   if (force_jxlart) {
     if (!t.MetaApply(image)) return false;
   } else {
-    did_it = TransformForward(t, image, wp_header, pool);
+    did_it = TransformForward(t, image, wp_header, pool, cparams);
   }
   if (did_it) image.transform.push_back(t);
   return did_it;
@@ -994,7 +995,7 @@ Status ModularFrameEncoder::ComputeEncodingData(
       }
     }
     if (!params.empty()) {
-      do_transform(gi, t, weighted::Header(), pool);
+      do_transform(gi, t, weighted::Header(), pool, false, &cparams_);
       max_bitdepth += 2;
     }
   }
@@ -1302,7 +1303,8 @@ Status ModularFrameEncoder::ComputeTokens(ThreadPool* pool) {
     JXL_RETURN_IF_ERROR(
         ModularCompress(stream_images_[stream_id], stream_options_[stream_id],
                         stream_id, tree_, stream_headers_[stream_id],
-                        tokens_[stream_id], &image_widths_[stream_id]));
+                        tokens_[stream_id], &image_widths_[stream_id],
+                        &cparams_));
     return true;
   };
   JXL_RETURN_IF_ERROR(RunOnPool(pool, 0, num_streams, ThreadPool::NoInit,
@@ -1364,7 +1366,7 @@ Status ModularFrameEncoder::EncodeStream(BitWriter* writer, AuxOut* aux_out,
   if (tokens_.empty()) {
     JXL_RETURN_IF_ERROR(ModularGenericCompress(
         stream_images_[stream_id], stream_options_[stream_id], *writer, aux_out,
-        layer, stream_id));
+        layer, stream_id, &cparams_));
   } else {
     JXL_RETURN_IF_ERROR(
         Bundle::Write(stream_headers_[stream_id], writer, layer, aux_out));
@@ -1439,6 +1441,8 @@ Status ModularFrameEncoder::PrepareStreamParams(const Rect& rect,
           Channel gc, Channel::Create(memory_manager, r.xsize(), r.ysize()));
       gc.hshift = fc.hshift;
       gc.vshift = fc.vshift;
+      gc.squeeze_debug_type = fc.squeeze_debug_type;
+      gc.squeeze_debug_pass = fc.squeeze_debug_pass;
       for (size_t y = 0; y < r.ysize(); ++y) {
         memcpy(gc.Row(y), r.ConstRow(fc.plane, y),
                r.xsize() * sizeof(pixel_type));

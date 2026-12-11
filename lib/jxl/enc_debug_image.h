@@ -26,6 +26,8 @@ Status DumpPlaneNormalized(const CompressParams& cparams, const char* label,
                            const Plane<float>& image);
 Status DumpPlaneNormalized(const CompressParams& cparams, const char* label,
                            const Plane<uint8_t>& image);
+Status DumpPlaneNormalized(const CompressParams& cparams, const char* label,
+                           const Plane<int32_t>& image);
 
 // Used to skip image creation if they won't be written to debug directory.
 static inline bool WantDebugOutput(const CompressParams& cparams) {

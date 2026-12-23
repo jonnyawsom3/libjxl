@@ -51,7 +51,7 @@ jobs:
       RELEASE_ARCH: ${{ matrix.arch }}
     steps:
     - name: Harden Runner
-      uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+      uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
       with:
         egress-policy: audit
 
@@ -59,7 +59,7 @@ jobs:
       run: |
         sudo rm -f /var/lib/man-db/auto-update
         sudo apt update
-        sudo apt install -y \
+        sudo apt install --no-install-recommends -y \
           asciidoc \
           clang \
           cmake \
@@ -131,7 +131,6 @@ jobs:
         os:
         - ubuntu:24.04
         - ubuntu:22.04
-        - ubuntu:20.04
         - debian:bookworm
         - debian:trixie
         - debian:sid
@@ -141,7 +140,7 @@ jobs:
 
     steps:
     - name: Harden Runner
-      uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+      uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
       with:
         egress-policy: audit
 
@@ -216,7 +215,7 @@ jobs:
     - name: Build libjxl
       run: |
         apt build-dep -y .
-        EXCLUDE_DEBIAN_PACKAGES="${{ matrix.exclude_debian_packages || '' }}" ./ci.sh debian_build jpeg-xl
+        ./ci.sh debian_build jpeg-xl
 
     - name: Stats
       run: |
@@ -278,7 +277,7 @@ jobs:
 
     steps:
     - name: Harden Runner
-      uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+      uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
       with:
         egress-policy: audit
 

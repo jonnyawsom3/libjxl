@@ -110,11 +110,8 @@ bool ParseCustomProgressiveAc(
     const size_t shift = values[i * 3 + 1];
     const size_t downsampling = values[i * 3 + 2];
 
-    // These are the coefficient counts and downsampling factors supported by
-    // the progressive AC splitter. The shift is bounded only by the width of
-    // the signed-int rounding operation used by that splitter.
-    if (num_coefficients <= 1 || num_coefficients > 8 ||
-        shift >= static_cast<size_t>(std::numeric_limits<int>::digits)) {
+    // Shift is encoded in a two-bit JPEG XL codestream field (0..3).
+    if (num_coefficients <= 1 || num_coefficients > 8 || shift > 3) {
       return false;
     }
     if (downsampling != 0 && downsampling != 1 && downsampling != 2 &&
@@ -930,11 +927,6 @@ void ProcessFlags(const jxl::extras::Codec codec,
 
   // Custom AC progression overrides the built-in progressive AC presets.
   if (cmdline->GetOption(args->opt_cprogressive_ac_id)->matched()) {
-    if (FROM_JXL_BOOL(args->lossless_jpeg) ||
-        args->modular == jxl::Override::kOn || args->distance == 0.0f) {
-      std::cerr << "--cprogressive_ac requires lossy VarDCT pixel encoding.\n";
-      exit(EXIT_FAILURE);
-    }
     if (cmdline->GetOption(args->opt_qprogressive_ac_id)->matched()) {
       std::cerr << "--cprogressive_ac cannot be combined with "
                    "--qprogressive_ac.\n";
@@ -948,7 +940,7 @@ void ProcessFlags(const jxl::extras::Codec codec,
           << "The number of triples must be 1..11 (the encoder maximum);\n"
           << "coefficient counts must be 2..8 and follow progressive split "
              "ordering;\n"
-          << "shifts must fit the encoder's signed-int rounding operation;\n"
+          << "shifts must be 0..3 (the codestream field maximum is 3);\n"
           << "downsampling values must be 0, 1, 2, 4 or 8 and be "
              "non-increasing.\n";
       exit(EXIT_FAILURE);

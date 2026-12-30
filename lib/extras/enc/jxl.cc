@@ -225,12 +225,6 @@ bool EncodeImageJXL(const JXLCompressParams& params, const PackedPixelFile& ppf,
   }
 
   bool has_jpeg_bytes = (jpeg_bytes != nullptr);
-  if (has_jpeg_bytes && !params.custom_progressive_passes.empty()) {
-    fprintf(stderr,
-            "Custom progressive AC splits require pixel input, not JPEG "
-            "lossless transcoding.\n");
-    return false;
-  }
   bool use_boxes = !ppf.metadata.exif.empty() || !ppf.metadata.xmp.empty() ||
                    !ppf.metadata.jhgm.empty() || !ppf.metadata.jumbf.empty() ||
                    !ppf.metadata.iptc.empty();

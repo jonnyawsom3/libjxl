@@ -19,6 +19,8 @@
 
 #include "lib/extras/packed_image.h"
 #include "lib/jxl/base/exif.h"
+#include "lib/jxl/enc_progressive_split.h"
+#include "lib/jxl/encode_internal.h"
 
 namespace jxl {
 namespace extras {
@@ -175,6 +177,36 @@ bool EncodeImageJXL(const JXLCompressParams& params, const PackedPixelFile& ppf,
     fprintf(stderr, "JxlEncoderFrameSettingsCreate failed\n");
     return false;
   }
+
+  // Keep this object alive until all queued frames have been encoded. The
+  // encoder copies the CompressParams containing this pointer into each frame.
+  jxl::ProgressiveMode custom_progressive_mode;
+  if (!params.custom_progressive_passes.empty()) {
+    if (params.custom_progressive_passes.size() > jxl::kMaxNumPasses) {
+      fprintf(stderr, "Too many custom progressive AC passes (maximum %zu).\n",
+              jxl::kMaxNumPasses);
+      return false;
+    }
+    custom_progressive_mode.num_passes =
+        static_cast<decltype(custom_progressive_mode.num_passes)>(
+            params.custom_progressive_passes.size());
+    for (size_t i = 0; i < params.custom_progressive_passes.size(); ++i) {
+      const JXLProgressivePass& pass = params.custom_progressive_passes[i];
+      auto& definition = custom_progressive_mode.passes[i];
+      definition.num_coefficients =
+          static_cast<decltype(definition.num_coefficients)>(
+              pass.num_coefficients);
+      definition.shift =
+          static_cast<decltype(definition.shift)>(pass.shift);
+      definition.suitable_for_downsampling_of_at_least =
+          static_cast<decltype(
+              definition.suitable_for_downsampling_of_at_least)>(
+              pass.suitable_for_downsampling_of_at_least);
+    }
+    settings->values.cparams.custom_progressive_mode =
+        &custom_progressive_mode;
+  }
+
   size_t option_idx = 0;
   if (!SetFrameOptions(params.options, 0, &option_idx, settings)) {
     return false;
@@ -193,6 +225,12 @@ bool EncodeImageJXL(const JXLCompressParams& params, const PackedPixelFile& ppf,
   }
 
   bool has_jpeg_bytes = (jpeg_bytes != nullptr);
+  if (has_jpeg_bytes && !params.custom_progressive_passes.empty()) {
+    fprintf(stderr,
+            "Custom progressive AC splits require pixel input, not JPEG "
+            "lossless transcoding.\n");
+    return false;
+  }
   bool use_boxes = !ppf.metadata.exif.empty() || !ppf.metadata.xmp.empty() ||
                    !ppf.metadata.jhgm.empty() || !ppf.metadata.jumbf.empty() ||
                    !ppf.metadata.iptc.empty();

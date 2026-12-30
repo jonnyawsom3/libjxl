@@ -19,12 +19,14 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -42,6 +44,7 @@
 #include "lib/jxl/base/printf_macros.h"
 #include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
+#include "lib/jxl/enc_progressive_split.h"
 #include "tools/args.h"
 #include "tools/cmdline.h"
 #include "tools/codec_config.h"
@@ -57,6 +60,86 @@ inline bool ParsePhotonNoiseParameter(const char* arg, float* out) {
 }
 inline bool ParseIntensityTarget(const char* arg, float* out) {
   return ParseFloat(arg, out) && *out > 0;
+}
+
+bool ParseCustomProgressiveAc(
+    const std::string& arg,
+    std::vector<jxl::extras::JXLProgressivePass>* passes) {
+  std::vector<size_t> values;
+  size_t begin = 0;
+
+  while (begin <= arg.size()) {
+    const size_t comma = arg.find(',', begin);
+    const std::string token =
+        arg.substr(begin, comma == std::string::npos
+                              ? std::string::npos
+                              : comma - begin);
+    if (token.empty()) return false;
+
+    for (unsigned char c : token) {
+      if (!std::isdigit(c)) return false;
+    }
+
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long value = std::strtoull(token.c_str(), &end, 10);
+    if (errno == ERANGE || end == token.c_str() || *end != '\0' ||
+        value > std::numeric_limits<size_t>::max()) {
+      return false;
+    }
+    values.push_back(static_cast<size_t>(value));
+
+    if (comma == std::string::npos) break;
+    begin = comma + 1;
+  }
+
+  // Keep the encoder's existing fixed pass capacity. One pass is accepted;
+  // there is no additional minimum-pass or mandatory-final-pass restriction.
+  if (values.empty() || values.size() % 3 != 0 ||
+      values.size() / 3 > jxl::kMaxNumPasses) {
+    return false;
+  }
+
+  passes->clear();
+  size_t previous_num_coefficients = 1;
+  size_t previous_shift = 0;
+  size_t previous_downsampling = 8;
+
+  for (size_t i = 0; i < values.size() / 3; ++i) {
+    const size_t num_coefficients = values[i * 3];
+    const size_t shift = values[i * 3 + 1];
+    const size_t downsampling = values[i * 3 + 2];
+
+    // These are the coefficient counts and downsampling factors supported by
+    // the progressive AC splitter. The shift is bounded only by the width of
+    // the signed-int rounding operation used by that splitter.
+    if (num_coefficients <= 1 || num_coefficients > 8 ||
+        shift >= static_cast<size_t>(std::numeric_limits<int>::digits)) {
+      return false;
+    }
+    if (downsampling != 0 && downsampling != 1 && downsampling != 2 &&
+        downsampling != 4 && downsampling != 8) {
+      return false;
+    }
+
+    // Match the progressive split ordering: coefficient count increases, or
+    // remains equal only when the shift decreases; downsampling thresholds do
+    // not increase between passes.
+    if (!(num_coefficients > previous_num_coefficients ||
+          (num_coefficients == previous_num_coefficients &&
+           shift < previous_shift))) {
+      return false;
+    }
+    if (downsampling > previous_downsampling) return false;
+
+    passes->push_back(
+        {num_coefficients, shift, downsampling});
+    previous_num_coefficients = num_coefficients;
+    previous_shift = shift;
+    previous_downsampling = downsampling;
+  }
+
+  return true;
 }
 }  // namespace
 
@@ -296,10 +379,18 @@ struct CompressArgs {
                            "Use the progressive mode for AC.", &progressive_ac,
                            &SetBooleanTrue, 2);
 
-    cmdline->AddOptionFlag(
+    opt_qprogressive_ac_id = cmdline->AddOptionFlag(
         '\0', "qprogressive_ac",
         "Use the progressive mode for AC with shift quantization.",
         &qprogressive_ac, &SetBooleanTrue, 2);
+
+    opt_cprogressive_ac_id = cmdline->AddOptionValue(
+        '\0', "cprogressive_ac", "PARAMETERS",
+        "Custom progressive AC splits, specified as comma-separated triples:\n"
+        "    num_coefficients,shift,suitable_for_downsampling_of_at_least.\n"
+        "    Up to 11 passes (the encoder's existing maximum).\n"
+        "    Example: --cprogressive_ac=2,0,4,4,1,2,8,0,0.",
+        &cprogressive_ac, &ParseString, 2);
 
     cmdline->AddOptionValue(
         '\0', "progressive_dc", "-1..2",
@@ -539,6 +630,7 @@ struct CompressArgs {
   bool progressive = false;
   bool progressive_ac = false;
   bool qprogressive_ac = false;
+  std::string cprogressive_ac;
   bool modular_lossy_palette = false;
   int64_t progressive_dc = -1;
   int64_t upsampling_mode = -1;
@@ -589,6 +681,8 @@ struct CompressArgs {
   CommandLineParser::OptionId opt_alpha_distance_id = -1;
   CommandLineParser::OptionId opt_quality_id = -1;
   CommandLineParser::OptionId opt_modular_group_size_id = -1;
+  CommandLineParser::OptionId opt_cprogressive_ac_id = -1;
+  CommandLineParser::OptionId opt_qprogressive_ac_id = -1;
   int64_t strip_alpha = -1;
 };
 
@@ -832,6 +926,37 @@ void ProcessFlags(const jxl::extras::Codec codec,
       args->responsive = 1;
       responsive_set = true;
     }
+  }
+
+  // Custom AC progression overrides the built-in progressive AC presets.
+  if (cmdline->GetOption(args->opt_cprogressive_ac_id)->matched()) {
+    if (FROM_JXL_BOOL(args->lossless_jpeg) ||
+        args->modular == jxl::Override::kOn || args->distance == 0.0f) {
+      std::cerr << "--cprogressive_ac requires lossy VarDCT pixel encoding.\n";
+      exit(EXIT_FAILURE);
+    }
+    if (cmdline->GetOption(args->opt_qprogressive_ac_id)->matched()) {
+      std::cerr << "--cprogressive_ac cannot be combined with "
+                   "--qprogressive_ac.\n";
+      exit(EXIT_FAILURE);
+    }
+    if (!ParseCustomProgressiveAc(args->cprogressive_ac,
+                                  &params->custom_progressive_passes)) {
+      std::cerr
+          << "Invalid --cprogressive_ac. Expected comma-separated triples:\n"
+          << "num_coefficients,shift,suitable_for_downsampling_of_at_least.\n"
+          << "The number of triples must be 1..11 (the encoder maximum);\n"
+          << "coefficient counts must be 2..8 and follow progressive split "
+             "ordering;\n"
+          << "shifts must fit the encoder's signed-int rounding operation;\n"
+          << "downsampling values must be 0, 1, 2, 4 or 8 and be "
+             "non-increasing.\n";
+      exit(EXIT_FAILURE);
+    }
+    args->progressive_ac = true;
+    args->qprogressive_ac = false;
+  } else {
+    params->custom_progressive_passes.clear();
   }
 
   if (args->group_order != jxl::Override::kOn &&

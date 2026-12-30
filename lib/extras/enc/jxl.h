@@ -36,8 +36,19 @@ struct JXLOption {
   size_t frame_index;
 };
 
+// One custom progressive AC pass, as accepted by cjxl's --cprogressive_ac.
+struct JXLProgressivePass {
+  size_t num_coefficients;
+  size_t shift;
+  size_t suitable_for_downsampling_of_at_least;
+};
+
 struct JXLCompressParams {
   std::vector<JXLOption> options;
+
+  // Custom progressive AC pass definitions. Empty means use the normal
+  // progressive AC settings selected by the frame options.
+  std::vector<JXLProgressivePass> custom_progressive_passes;
 
   // Target butteraugli distance, 0.0 means lossless.
   float distance = 1.0f;

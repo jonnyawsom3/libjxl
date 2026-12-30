@@ -293,7 +293,7 @@ void SetProgressiveMode(const CompressParams& cparams,
        /*suitable_for_downsampling_of_at_least=*/0},
   };
   constexpr PassDefinition progressive_passes_dc_quant_ac_full_ac[] = {
-      {/*num_coefficients=*/2, /*shift=*/3,
+      {/*num_coefficients=*/3, /*shift=*/3,
        /*suitable_for_downsampling_of_at_least=*/4},
       {/*num_coefficients=*/4, /*shift=*/2,
        /*suitable_for_downsampling_of_at_least=*/2},
